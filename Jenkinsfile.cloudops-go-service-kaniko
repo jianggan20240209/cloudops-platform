@@ -1,0 +1,283 @@
+// 通用 Go 服务镜像构建流水线（Kaniko，集群内构建，无需 Docker daemon）
+//
+// 用途：cloudops-auth / cloudops-k8s-manager / cloudops-notify / cloudops-worker
+// 这四个服务零第三方依赖，Dockerfile 用 FROM scratch，构建可完全离线
+// （GOPROXY=off），只有 go build 本身需要 golang 镜像，而它在 Harbor 里。
+//
+// 参数化设计：一个 Jenkinsfile 服务四个服务，避免复制四份 90% 相同的 DSL。
+//   SERVICE       服务目录名，如 cloudops-auth
+//   IMAGE_TAG     镜像 tag，默认 main-<BUILD_NUMBER>
+//   ARGOCD_APP    Argo CD Application 名，默认 <SERVICE>-dev
+//   UPDATE_ARGOCD 是否同步更新 Argo 的 app.imageTag（默认 true）
+pipeline {
+    agent {
+        kubernetes {
+            yaml '''
+apiVersion: v1
+kind: Pod
+spec:
+  serviceAccountName: jenkins-kaniko-agent
+  imagePullSecrets:
+    - name: harbor-pull-secret
+  containers:
+    - name: jnlp
+      image: harbor-server.jianggan.cn/jenkins/inbound-agent:3384.v60d89463d9e0-2-jdk25
+      imagePullPolicy: IfNotPresent
+    - name: kaniko
+      image: harbor-server.jianggan.cn/kaniko/executor:v1.24.0-debug
+      imagePullPolicy: IfNotPresent
+      command:
+        - sleep
+      args:
+        - "999999"
+      volumeMounts:
+        - name: docker-config
+          mountPath: /kaniko/.docker
+        - name: jianggan-root-ca
+          mountPath: /kaniko/certs
+          readOnly: true
+    - name: curl
+      image: harbor-server.jianggan.cn/library/curl:8.16.0
+      imagePullPolicy: IfNotPresent
+      command:
+        - cat
+      tty: true
+      securityContext:
+        runAsUser: 0
+      volumeMounts:
+        - name: workspace-volume
+          mountPath: /home/jenkins/agent
+  volumes:
+    - name: docker-config
+      secret:
+        secretName: harbor-pull-secret
+        items:
+          - key: .dockerconfigjson
+            path: config.json
+    - name: jianggan-root-ca
+      secret:
+        secretName: jianggan-root-ca
+'''
+        }
+    }
+
+    parameters {
+        string(name: 'SERVICE', defaultValue: 'cloudops-auth', description: '服务目录名（services/<SERVICE>）')
+        string(name: 'IMAGE_TAG', defaultValue: '', description: '镜像 tag，留空则用 main-<BUILD_NUMBER>')
+        string(name: 'ARGOCD_APP', defaultValue: '', description: 'Argo CD Application 名，留空则用 <SERVICE>-dev')
+        booleanParam(name: 'UPDATE_ARGOCD', defaultValue: true, description: '是否更新 Argo app.imageTag 并同步')
+    }
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        skipDefaultCheckout(true)
+    }
+
+    environment {
+        REGISTRY = "harbor-server.jianggan.cn"
+        IMAGE_ORG = "cloudops"
+        GO_BUILD_IMAGE = "harbor-server.jianggan.cn/library/golang:1.23-alpine"
+        ARGOCD_SERVER = "https://argocd.jianggan.cn"
+        GIT_CONFIG_COUNT = '3'
+        GIT_CONFIG_KEY_0 = 'http.version'
+        GIT_CONFIG_VALUE_0 = 'HTTP/1.1'
+        GIT_CONFIG_KEY_1 = 'http.lowSpeedLimit'
+        GIT_CONFIG_VALUE_1 = '0'
+        GIT_CONFIG_KEY_2 = 'http.lowSpeedTime'
+        GIT_CONFIG_VALUE_2 = '999999'
+    }
+
+    stages {
+        stage('Resolve Parameters') {
+            steps {
+                script {
+                    env.SVC = params.SERVICE?.trim() ?: 'cloudops-auth'
+                    env.IMAGE = "${env.REGISTRY}/${env.IMAGE_ORG}/${env.SVC}"
+                    env.TAG = params.IMAGE_TAG?.trim() ? "${params.IMAGE_TAG.trim()}" : "main-${env.BUILD_NUMBER}"
+                    env.APP_NAME = params.ARGOCD_APP?.trim() ? "${params.ARGOCD_APP.trim()}" : "${env.SVC}-dev"
+
+                    if (!(env.SVC ==~ /^(cloudops-auth|cloudops-k8s-manager|cloudops-notify|cloudops-worker)$/)) {
+                        error "未知服务 ${env.SVC}，仅支持 cloudops-auth / cloudops-k8s-manager / cloudops-notify / cloudops-worker"
+                    }
+                    echo "SERVICE=${env.SVC} IMAGE=${env.IMAGE}:${env.TAG} ARGOCD_APP=${env.APP_NAME}"
+                }
+            }
+        }
+
+        stage('Prepare Git') {
+            steps {
+                sh '''
+                  git --version
+                  git config --global --unset-all http.proxy || true
+                  git config --global --unset-all https.proxy || true
+                  unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy || true
+                  git config --global http.version HTTP/1.1
+                  git config --global http.lowSpeedLimit 0
+                  git config --global http.lowSpeedTime 999999
+                '''
+            }
+        }
+
+        stage('Checkout') {
+            steps {
+                retry(3) {
+                    git branch: 'main',
+                        credentialsId: 'github-user',
+                        url: 'https://github.com/jianggan20240209/cloudops-platform.git'
+                }
+            }
+        }
+
+        stage('Show Build Context') {
+            steps {
+                sh '''
+                  set -eu
+                  echo "===== WORKSPACE ====="
+                  pwd
+                  echo "===== services/${SVC} ====="
+                  find "services/${SVC}" -maxdepth 2 -type f | sort
+                  GIT_COMMIT_SHORT="$(git rev-parse --short=12 HEAD)"
+                  BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                  cat > "${WORKSPACE}/go-service-build.env" <<EOF
+GIT_COMMIT_SHORT=${GIT_COMMIT_SHORT}
+BUILD_TIME=${BUILD_TIME}
+EOF
+                  cat "${WORKSPACE}/go-service-build.env"
+                '''
+            }
+        }
+
+        stage('Build And Push Image') {
+            steps {
+                container('kaniko') {
+                    sh '''
+                      set -eu
+                      . "${WORKSPACE}/go-service-build.env"
+                      echo "IMAGE=${IMAGE}:${TAG}"
+                      echo "GO_BUILD_IMAGE=${GO_BUILD_IMAGE}"
+
+                      /kaniko/executor \
+                        --image-download-retry=3 \
+                        --image-fs-extract-retry=3 \
+                        --context "${WORKSPACE}/services/${SVC}" \
+                        --dockerfile "${WORKSPACE}/services/${SVC}/Dockerfile" \
+                        --destination "${IMAGE}:${TAG}" \
+                        --build-arg GO_BUILD_IMAGE="${GO_BUILD_IMAGE}" \
+                        --build-arg VERSION="${TAG}" \
+                        --build-arg COMMIT="${GIT_COMMIT_SHORT}" \
+                        --build-arg BUILD_TIME="${BUILD_TIME}" \
+                        --registry-certificate harbor-server.jianggan.cn=/kaniko/certs/jianggan-root-ca.crt
+                    '''
+                }
+            }
+        }
+
+        stage('Update Argo CD Image Tag') {
+            when { expression { params.UPDATE_ARGOCD } }
+            steps {
+                script {
+                    writeFile file: 'argocd-image-tag-patch.json', text: groovy.json.JsonOutput.toJson([
+                        spec: [
+                            source: [
+                                helm: [
+                                    parameters: [
+                                        [name: 'app.imageTag', value: env.TAG, forceString: true]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ])
+                }
+                container('curl') {
+                    sh '''
+                      set -eu
+                      APP_API="https://kubernetes.default.svc/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/${APP_NAME}"
+                      K8S_SA_TOKEN="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)"
+                      K8S_SA_CA="/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+                      echo "Patch ${APP_NAME} imageTag=${TAG}"
+                      curl -fsS --cacert "${K8S_SA_CA}" \
+                        -H "Authorization: Bearer ${K8S_SA_TOKEN}" \
+                        -H "Content-Type: application/merge-patch+json" \
+                        -X PATCH \
+                        --data @"${WORKSPACE}/argocd-image-tag-patch.json" \
+                        "${APP_API}"
+
+                      APP_JSON="$(curl -fsS --cacert "${K8S_SA_CA}" \
+                        -H "Authorization: Bearer ${K8S_SA_TOKEN}" \
+                        "${APP_API}")"
+                      APP_COMPACT="$(printf '%s' "${APP_JSON}" | tr -d '\\n\\r\\t ')"
+                      CURRENT_TAG="$(printf '%s' "${APP_COMPACT}" | sed 's/"status":{.*$//' | sed -n 's/.*"name":"app.imageTag","value":"\\([^"]*\\)".*/\\1/p' | head -n 1)"
+                      if [ "${CURRENT_TAG}" != "${TAG}" ]; then
+                        echo "Failed to update app.imageTag: expected ${TAG}, got ${CURRENT_TAG:-<empty>}"
+                        printf '%s\\n' "${APP_JSON}"
+                        exit 1
+                      fi
+                      echo "Argo CD app.imageTag updated to ${TAG}"
+                    '''
+                }
+            }
+        }
+
+        stage('Sync Argo CD Application') {
+            when { expression { params.UPDATE_ARGOCD } }
+            steps {
+                writeFile file: 'argocd-refresh-patch.json', text: '{"metadata":{"annotations":{"argocd.argoproj.io/refresh":"hard"}}}'
+                writeFile file: 'argocd-sync-patch.json', text: '{"operation":{"sync":{"revision":"main","prune":true}}}'
+                container('curl') {
+                    sh '''
+                      set -eu
+                      APP_API="https://kubernetes.default.svc/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/${APP_NAME}"
+                      K8S_SA_TOKEN="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)"
+                      K8S_SA_CA="/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+                      curl -fsS --cacert "${K8S_SA_CA}" \
+                        -H "Authorization: Bearer ${K8S_SA_TOKEN}" \
+                        -H "Content-Type: application/merge-patch+json" \
+                        -X PATCH --data @"${WORKSPACE}/argocd-refresh-patch.json" "${APP_API}"
+                      curl -fsS --cacert "${K8S_SA_CA}" \
+                        -H "Authorization: Bearer ${K8S_SA_TOKEN}" \
+                        -H "Content-Type: application/merge-patch+json" \
+                        -X PATCH --data @"${WORKSPACE}/argocd-sync-patch.json" "${APP_API}"
+                    '''
+                }
+            }
+        }
+
+        stage('Verify Rollout') {
+            when { expression { params.UPDATE_ARGOCD } }
+            steps {
+                container('curl') {
+                    sh '''
+                      set -eu
+                      APP_API="https://kubernetes.default.svc/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/${APP_NAME}"
+                      K8S_SA_TOKEN="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)"
+                      K8S_SA_CA="/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+                      for i in $(seq 1 40); do
+                        APP_JSON="$(curl -fsS --cacert "${K8S_SA_CA}" -H "Authorization: Bearer ${K8S_SA_TOKEN}" "${APP_API}")"
+                        COMPACT="$(printf '%s' "${APP_JSON}" | tr -d '\\n\\r\\t')"
+                        SYNC="$(printf '%s' "${COMPACT}" | sed -n 's/.*"sync":{"status":"\\([^"]*\\)".*/\\1/p' | head -n 1)"
+                        HEALTH="$(printf '%s' "${COMPACT}" | sed -n 's/.*"health":{"status":"\\([^"]*\\)".*/\\1/p' | head -n 1)"
+                        echo "attempt=${i} sync=${SYNC:-unknown} health=${HEALTH:-unknown}"
+                        if [ "${SYNC}" = "Synced" ] && [ "${HEALTH}" = "Healthy" ]; then
+                          echo "${APP_NAME} synced and healthy"
+                          exit 0
+                        fi
+                        sleep 5
+                      done
+                      echo "Timed out waiting for ${APP_NAME}"
+                      exit 1
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "已推送 ${IMAGE}:${TAG}，Argo 应用 ${APP_NAME}"
+        }
+        failure {
+            echo "构建失败：服务 ${SERVICE}，请查看上方日志"
+        }
+    }
+}

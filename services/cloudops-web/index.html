@@ -185,6 +185,33 @@
       grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
       gap: 12px;
     }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px;
+    }
+    .kpi {
+      padding: 14px 16px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--bg-elev);
+    }
+    .kpi .kpi-label {
+      font-size: 11px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .kpi .kpi-value {
+      font-size: 24px;
+      font-weight: 700;
+      font-family: var(--mono);
+      letter-spacing: -0.02em;
+    }
+    .kpi.ok .kpi-value { color: var(--ok); }
+    .kpi.warn .kpi-value { color: var(--warn); }
+    .kpi.err .kpi-value { color: var(--err); }
     .jump-card {
       display: flex;
       flex-direction: column;
@@ -343,6 +370,28 @@
       </div>
 
       <div class="nav-group">
+        <div class="nav-group-title">集群运维</div>
+        <button class="nav-item" type="button" data-view="cluster"><span class="dot"></span>集群总览</button>
+        <button class="nav-item" type="button" data-view="abnormal"><span class="dot"></span>异常 Pod</button>
+        <button class="nav-item" type="button" data-view="boot"><span class="dot"></span>重启自恢复</button>
+        <button class="nav-item" type="button" data-view="podmetric"><span class="dot"></span>Pod 用量</button>
+        <button class="nav-item" type="button" data-view="workloads"><span class="dot"></span>工作负载</button>
+        <button class="nav-item" type="button" data-view="resources-k8s"><span class="dot"></span>集群资源</button>
+        <button class="nav-item" type="button" data-view="endpoints"><span class="dot"></span>端点健康</button>
+        <button class="nav-item" type="button" data-view="storage"><span class="dot"></span>存储健康</button>
+        <button class="nav-item" type="button" data-view="policies"><span class="dot"></span>准入策略</button>
+        <button class="nav-item" type="button" data-view="podlogs"><span class="dot"></span>Pod 日志</button>
+      </div>
+
+      <div class="nav-group">
+        <div class="nav-group-title">平台运行</div>
+        <button class="nav-item" type="button" data-view="services"><span class="dot"></span>服务健康</button>
+        <button class="nav-item" type="button" data-view="tasks"><span class="dot"></span>任务调度</button>
+        <button class="nav-item" type="button" data-view="notify"><span class="dot"></span>通知渠道</button>
+        <button class="nav-item" type="button" data-view="access"><span class="dot"></span>账号与权限</button>
+      </div>
+
+      <div class="nav-group">
         <div class="nav-group-title">可观测</div>
         <button class="nav-item active" type="button" data-view="observe-jumps"><span class="dot"></span>观测入口</button>
         <button class="nav-item" type="button" data-view="alerts"><span class="dot"></span>告警中心</button>
@@ -380,6 +429,313 @@
       </div>
 
       <main class="content">
+        <section class="view" id="view-cluster">
+          <div class="panel">
+            <h3>集群总览</h3>
+            <p class="hint">数据来源 <code class="inline">cloudops-k8s-manager</code>，直读 K8s REST API（只读 SA）。</p>
+            <div class="actions">
+              <button id="btnCluster" type="button">刷新</button>
+              <span id="clusterStatus" class="meta">就绪</span>
+            </div>
+            <div id="clusterKpi" class="kpi-grid" style="margin-top:14px;"></div>
+            <div id="clusterNodes" class="logs" style="margin-top:14px;"><div class="empty">点击刷新</div></div>
+          </div>
+        </section>
+
+        <section class="view" id="view-abnormal">
+          <div class="panel">
+            <h3>异常 Pod</h3>
+            <p class="hint">
+              判定口径：非 Running / 未 Ready / CrashLoop / ImagePull / 非零退出码 才算异常；
+              「Running 且 Ready 但历史重启多」只标记 <code class="inline">flapping</code>，不报警。
+            </p>
+            <div class="actions">
+              <button id="btnAbnormal" type="button">刷新异常</button>
+              <label style="flex-direction:row;align-items:center;gap:6px;">
+                <input id="abnFlapping" type="checkbox" style="width:auto;" /> 显示 flapping
+              </label>
+              <span id="abnStatus" class="meta">就绪</span>
+            </div>
+            <div id="abnMeta" class="meta" style="margin:10px 0;"></div>
+            <div id="abnList" class="logs"><div class="empty">点击刷新</div></div>
+          </div>
+        </section>
+
+        <section class="view" id="view-boot">
+          <div class="panel">
+            <h3>重启自恢复体检</h3>
+            <p class="hint">
+              回答「集群关机重启后这些工作负载会不会自己回来」。只读，不改任何资源：
+              检查裸 Pod（无 controller）、副本缩 0、就绪不足、PDB 覆盖、PV 回收策略。
+            </p>
+            <div class="actions">
+              <button id="btnBoot" type="button">运行体检</button>
+              <span id="bootStatus" class="meta">就绪</span>
+            </div>
+            <div id="bootKpi" class="kpi-grid" style="margin-top:14px;"></div>
+            <div class="grid" style="margin-top:14px;">
+              <div>
+                <p class="hint">检查项</p>
+                <div id="bootChecks" class="logs"><div class="empty">点击运行体检</div></div>
+              </div>
+              <div>
+                <p class="hint">风险明细（high 优先）</p>
+                <div id="bootRisks" class="logs"><div class="empty">点击运行体检</div></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="view" id="view-podmetric">
+          <div class="panel">
+            <h3>Pod 资源用量</h3>
+            <p class="hint">来自 metrics.k8s.io（metrics-server）。按 CPU / 内存倒排，用于找热点与浪费。</p>
+            <div class="grid">
+              <label>Namespace（空=全部）
+                <input id="pmNs" placeholder="cloudops-dev" />
+              </label>
+              <label>排序
+                <select id="pmSort">
+                  <option value="cpu">CPU 倒排</option>
+                  <option value="memory">内存倒排</option>
+                  <option value="name">按名称</option>
+                </select>
+              </label>
+            </div>
+            <div class="actions">
+              <button id="btnPodMetric" type="button">查询用量</button>
+              <span id="pmStatus" class="meta">就绪</span>
+            </div>
+            <div id="pmList" class="logs" style="margin-top:12px;"><div class="empty">点击查询</div></div>
+          </div>
+        </section>
+
+        <section class="view" id="view-workloads">
+          <div class="panel">
+            <h3>工作负载</h3>
+            <div class="grid">
+              <label>Namespace（空=全部）
+                <input id="wlNs" placeholder="cloudops-dev" />
+              </label>
+              <label>类型
+                <select id="wlKind">
+                  <option value="deployments">Deployment</option>
+                  <option value="statefulsets">StatefulSet</option>
+                  <option value="daemonsets">DaemonSet</option>
+                </select>
+              </label>
+            </div>
+            <div class="actions">
+              <button id="btnWorkloads" type="button">刷新</button>
+              <span id="wlStatus" class="meta">就绪</span>
+            </div>
+            <div id="wlList" class="logs" style="margin-top:12px;"><div class="empty">点击刷新</div></div>
+          </div>
+        </section>
+
+        <section class="view" id="view-resources-k8s">
+          <div class="panel">
+            <h3>集群资源</h3>
+            <p class="hint">Service / Ingress / PVC / HPA / ConfigMap（ConfigMap 只显示 key 名，不显示内容）。</p>
+            <div class="grid">
+              <label>Namespace（空=全部）
+                <input id="rkNs" placeholder="cloudops-dev" />
+              </label>
+              <label>资源类型
+                <select id="rkKind">
+                  <option value="services">Service</option>
+                  <option value="ingresses">Ingress</option>
+                  <option value="persistentvolumeclaims">PVC</option>
+                  <option value="hpa">HPA</option>
+                  <option value="configmaps">ConfigMap</option>
+                </select>
+              </label>
+            </div>
+            <div class="actions">
+              <button id="btnResK8s" type="button">查询</button>
+              <span id="rkStatus" class="meta">就绪</span>
+            </div>
+            <div id="rkList" class="logs" style="margin-top:12px;"><div class="empty">点击查询</div></div>
+          </div>
+        </section>
+
+        <section class="view" id="view-endpoints">
+          <div class="panel">
+            <h3>端点健康</h3>
+            <p class="hint">
+              Service 存在不等于能访问。<code class="inline">ready=0</code> 且有 selector 的 Service
+              现在访问一定 503 —— 这是「Pod 都 Running 但页面打不开」最常见的原因。
+              按 empty → degraded → ok 排序，只看有问题的就勾「只看异常」。
+            </p>
+            <div class="grid">
+              <label>Namespace（空=全部）
+                <input id="epNs" placeholder="cloudops-dev" />
+              </label>
+              <label>过滤器
+                <select id="epFilter">
+                  <option value="false">全部 Service</option>
+                  <option value="true">只看空端点 / 未就绪</option>
+                </select>
+              </label>
+            </div>
+            <div class="actions">
+              <button id="btnEndpoints" type="button">检查端点</button>
+              <span id="epStatus" class="meta">就绪</span>
+            </div>
+            <div id="epKpi" class="kpi-grid" style="margin-top:14px;"></div>
+            <div id="epList" class="logs" style="margin-top:12px;"><div class="empty">点击检查</div></div>
+          </div>
+        </section>
+
+        <section class="view" id="view-storage">
+          <div class="panel">
+            <h3>存储健康</h3>
+            <p class="hint">
+              Longhorn 卷 <code class="inline">robustness != healthy</code> 意味着副本退化，随时可能读失败；
+              PV 回收策略是 Delete 的卷，PVC 一删数据就没有了。
+            </p>
+            <div class="actions">
+              <button id="btnStorage" type="button">检查存储</button>
+              <span id="stoStatus" class="meta">就绪</span>
+            </div>
+            <div id="stoKpi" class="kpi-grid" style="margin-top:14px;"></div>
+            <div class="grid" style="margin-top:14px;">
+              <div>
+                <p class="hint">PVC 按 StorageClass 汇总</p>
+                <div id="stoClasses" class="logs"><div class="empty">点击检查</div></div>
+              </div>
+              <div>
+                <p class="hint">Longhorn 卷（不健康优先）</p>
+                <div id="stoVolumes" class="logs"><div class="empty">点击检查</div></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="view" id="view-policies">
+          <div class="panel">
+            <h3>准入策略</h3>
+            <p class="hint">
+              Kyverno 处于 <strong>Enforce</strong> 且 policyreport 里有 <code class="inline">fail</code>
+              时，下一个不合规 Pod 会被拒绝创建 —— 这是发布失败的高频原因，先在这里看。
+            </p>
+            <div class="actions">
+              <button id="btnPolicies" type="button">检查策略</button>
+              <span id="polStatus" class="meta">就绪</span>
+            </div>
+            <div id="polKpi" class="kpi-grid" style="margin-top:14px;"></div>
+            <div id="polList" class="logs" style="margin-top:12px;"><div class="empty">点击检查</div></div>
+          </div>
+        </section>
+
+        <section class="view" id="view-podlogs">
+          <div class="panel">
+            <h3>Pod 日志</h3>
+            <p class="hint">直接读 kubelet 日志流，最多 5000 行。排查 CrashLoop 时先看日志再看 Event。</p>
+            <div class="grid">
+              <label>Namespace
+                <input id="plNs" placeholder="cloudops-dev" />
+              </label>
+              <label>Pod
+                <input id="plPod" placeholder="cloudops-gateway-xxxx" />
+              </label>
+              <label>Container（空=默认）
+                <input id="plContainer" placeholder="可选" />
+              </label>
+              <label>行数
+                <input id="plTail" value="200" />
+              </label>
+            </div>
+            <div class="actions">
+              <button id="btnPodLogs" type="button">拉取日志</button>
+              <label class="meta"><input id="plPrev" type="checkbox" /> 上一次实例（previous）</label>
+              <span id="plStatus" class="meta">就绪</span>
+            </div>
+            <pre id="plOut" class="ai-out" style="margin-top:12px; max-height:520px; overflow:auto;"></pre>
+          </div>
+        </section>
+
+        <section class="view" id="view-services">
+          <div class="panel">
+            <h3>平台服务健康</h3>
+            <p class="hint">网关并发探测各后端 <code class="inline">/healthz</code>，3s 超时。</p>
+            <div class="actions">
+              <button id="btnServices" type="button">刷新</button>
+              <span id="svcStatus" class="meta">就绪</span>
+            </div>
+            <div id="svcKpi" class="kpi-grid" style="margin-top:14px;"></div>
+            <div id="svcList" class="logs" style="margin-top:14px;"><div class="empty">点击刷新</div></div>
+          </div>
+        </section>
+
+        <section class="view" id="view-tasks">
+          <div class="panel">
+            <h3>任务与定时调度</h3>
+            <p class="hint">cloudops-worker：内存队列 + 5 字段 cron。任务不入库，重启即清空（设计如此，避免引入 DB）。</p>
+            <div class="grid">
+              <label>任务类型
+                <select id="taskKind">
+                  <option value="noop">noop</option>
+                  <option value="http_call">http_call</option>
+                  <option value="k8s_abnormal_scan">k8s_abnormal_scan</option>
+                  <option value="notify">notify</option>
+                </select>
+              </label>
+              <label>参数 JSON
+                <input id="taskPayload" value='{"url":"http://cloudops-gateway.cloudops-dev.svc.cluster.local/healthz"}' />
+              </label>
+              <label>Cron（可选，空=立即执行）
+                <input id="taskCron" placeholder="*/5 * * * *" />
+              </label>
+            </div>
+            <div class="actions">
+              <button id="btnTaskSubmit" type="button">提交任务</button>
+              <button id="btnTaskList" class="secondary" type="button">刷新任务</button>
+              <button id="btnTaskStats" class="secondary" type="button">统计</button>
+              <span id="taskStatus" class="meta">就绪</span>
+            </div>
+            <div id="taskStats" class="meta" style="margin:10px 0;"></div>
+            <div id="taskList" class="logs"><div class="empty">无任务</div></div>
+          </div>
+        </section>
+
+        <section class="view" id="view-notify">
+          <div class="panel">
+            <h3>通知渠道</h3>
+            <p class="hint">渠道 URL 只显示脱敏值（<code class="inline">&lt;redacted&gt;</code>），真实 webhook 在 Secret 里。</p>
+            <div class="actions">
+              <button id="btnNotifyChannels" type="button">刷新渠道</button>
+              <button id="btnNotifyHistory" class="secondary" type="button">发送历史</button>
+              <span id="ntfStatus" class="meta">就绪</span>
+            </div>
+            <div id="ntfList" class="logs" style="margin-top:12px;"><div class="empty">点击刷新</div></div>
+          </div>
+        </section>
+
+        <section class="view" id="view-access">
+          <div class="panel">
+            <h3>账号与权限</h3>
+            <p class="hint">cloudops-auth：HMAC-SHA256 无状态 token，角色 admin / operator / developer / viewer。</p>
+            <div class="grid">
+              <label>用户名
+                <input id="authUser" value="admin" />
+              </label>
+              <label>密码
+                <input id="authPass" type="password" placeholder="仅用于本地联调，不落盘" />
+              </label>
+            </div>
+            <div class="actions">
+              <button id="btnLogin" type="button">登录</button>
+              <button id="btnMe" class="secondary" type="button">当前身份</button>
+              <button id="btnUsers" class="secondary" type="button">用户列表</button>
+              <button id="btnRoles" class="secondary" type="button">角色矩阵</button>
+              <button id="btnLogout" class="secondary" type="button">清除 token</button>
+              <span id="authStatus" class="meta">就绪</span>
+            </div>
+            <pre id="authOut" class="logs" style="margin-top:12px;max-height:50vh;white-space:pre-wrap;padding:12px;"></pre>
+          </div>
+        </section>
+
         <section class="view active" id="view-observe-jumps">
           <div class="panel">
             <h3>观测跳转</h3>
@@ -413,6 +769,20 @@
             <p class="hint" style="margin-top:12px;">
               Hubble：<code class="inline">kubectl -n kube-system port-forward --address 0.0.0.0 svc/hubble-ui 12000:80</code>
             </p>
+          </div>
+          <div class="panel">
+            <h3>观测栈实时状态</h3>
+            <p class="hint">
+              2026-12-28 新增。旧版本这里只有静态链接，链接是不是真活着没人知道 ——
+              重启/证书过期/Service 改名都会让链接变成死链。这里直接问
+              <code class="inline">/api/v1/k8s/services</code>，把每个入口背后的
+              Service 端点数和告警/日志后端是否就绪列出来。
+            </p>
+            <div class="actions">
+              <button id="btnObserveStack" type="button">检查观测栈</button>
+              <span id="obsStackStatus" class="meta">就绪</span>
+            </div>
+            <div id="obsStackList" class="logs" style="margin-top:12px;"><div class="empty">点击检查</div></div>
           </div>
         </section>
 
@@ -608,11 +978,34 @@ cloudops-cicd main</textarea>
     const AIOPS_ASK = "/api/v1/aiops/ask";
     const AIOPS_DIAG = "/api/v1/aiops/diagnose";
     const AIOPS_BACKUP = "/api/v1/aiops/backup/jobs";
+
+    // 新增：集群 / 平台运行 相关
+    const K8S = "/api/v1/k8s";
+    const PLATFORM_SERVICES = "/api/v1/platform/services";
+    const WORKER = "/api/v1/worker";
+    const NOTIFY = "/api/v1/notify";
+    const AUTH = "/api/v1/auth";
+    const AUTHZ = "/api/v1/authz";
+    const TOKEN_KEY = "cloudops.token";
     const GRAFANA_BASE = "https://grafana.jianggan.cn";
     const HUBBLE_URL = "http://192.168.1.200:12000";
     const HUBBLE_PF = "kubectl -n kube-system port-forward --address 0.0.0.0 svc/hubble-ui 12000:80";
 
     const VIEW_META = {
+      cluster: { title: "集群总览", sub: "节点 / Pod / 异常数 KPI（cloudops-k8s-manager）" },
+      abnormal: { title: "异常 Pod", sub: "真实故障判定，flapping 单独标记" },
+      boot: { title: "重启自恢复", sub: "裸 Pod / 缩 0 / PDB / PV 回收策略体检（只读）" },
+      podmetric: { title: "Pod 用量", sub: "metrics.k8s.io CPU / 内存倒排" },
+      workloads: { title: "工作负载", sub: "Deployment / StatefulSet / DaemonSet 就绪情况" },
+      endpoints: { title: "端点健康", sub: "Service 端点是否为空 —— 503 的直接原因" },
+      storage: { title: "存储健康", sub: "Longhorn 卷 robustness / PVC 绑定 / 回收策略" },
+      policies: { title: "准入策略", sub: "Kyverno Enforce + policyreport 违规" },
+      "resources-k8s": { title: "集群资源", sub: "Service / Ingress / PVC / HPA / ConfigMap（脱敏）" },
+      podlogs: { title: "Pod 日志", sub: "kubelet 日志流，用于 CrashLoop 排障" },
+      services: { title: "服务健康", sub: "网关聚合各后端 /healthz" },
+      tasks: { title: "任务调度", sub: "cloudops-worker 任务队列与 cron" },
+      notify: { title: "通知渠道", sub: "cloudops-notify 渠道与发送历史" },
+      access: { title: "账号与权限", sub: "cloudops-auth 登录 / 角色矩阵" },
       "observe-jumps": { title: "观测入口", sub: "Grafana / Tempo / Hubble / Alertmanager 快捷跳转" },
       alerts: { title: "告警中心", sub: "Alertmanager firing 列表与详情聚合" },
       logs: { title: "日志查询", sub: "VictoriaLogs · 支持 namespace / pod / trace_id" },
@@ -635,6 +1028,17 @@ cloudops-cicd main</textarea>
       $("pageSub").textContent = meta.sub;
       $("sidebar").classList.remove("open");
       location.hash = name;
+      // 进入视图时自动加载一次，省掉「先点刷新」这一步
+      if (name === "resources-k8s" && typeof loadClusterResources === "function") loadClusterResources();
+      if (name === "boot" && typeof loadBootReadiness === "function") loadBootReadiness();
+      if (name === "podmetric" && typeof loadPodMetrics === "function") loadPodMetrics();
+      if (name === "endpoints" && typeof loadEndpoints === "function") loadEndpoints();
+      if (name === "storage" && typeof loadStorage === "function") loadStorage();
+      if (name === "policies" && typeof loadPolicies === "function") loadPolicies();
+      if (name === "observe-jumps" && typeof loadObserveStack === "function") loadObserveStack();
+      if (name === "abnormal" && typeof loadAbnormal === "function") loadAbnormal();
+      if (name === "workloads" && typeof loadWorkloads === "function") loadWorkloads();
+      if (name === "cluster" && typeof loadCluster === "function") loadCluster();
     }
 
     document.querySelectorAll(".nav-item").forEach((btn) => {
@@ -1105,6 +1509,733 @@ cloudops-cicd main</textarea>
     });
     $("trace_id").addEventListener("input", refreshJumpLinks);
     refreshJumpLinks();
+
+    // ---------------------------------------------------------------- 集群 / 平台
+    function kpi(label, value, cls) {
+      return '<div class="kpi ' + (cls || "") + '"><div class="kpi-label">' + escapeHtml(label) +
+        '</div><div class="kpi-value">' + escapeHtml(String(value)) + "</div></div>";
+    }
+
+    async function jget(url) {
+      const res = await fetch(url, { headers: authHeaders() });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || data.error || ("HTTP " + res.status));
+      return data;
+    }
+
+    // apiFetch：带 token 的原始 fetch，供需要读 text/plain（Pod 日志）的场景使用。
+    // 2026-12-28 修：此前 loadPodLogs 直接调 apiFetch 但函数从未定义，
+    // 导致「Pod 日志」页必然抛 ReferenceError，整页不可用。
+    async function apiFetch(url, opts) {
+      const options = Object.assign({}, opts || {});
+      options.headers = Object.assign({}, authHeaders(), (opts && opts.headers) || {});
+      return fetch(url, options);
+    }
+
+    async function loadCluster() {
+      const st = $("clusterStatus");
+      st.textContent = "加载中…";
+      st.classList.remove("err");
+      try {
+        const [s, n, m] = await Promise.all([
+          jget(K8S + "/summary"),
+          jget(K8S + "/nodes"),
+          jget(K8S + "/metrics/nodes").catch(() => ({ available: false, nodes: [] }))
+        ]);
+        // 2026-12-28 修：k8s-manager 返回的字段是 nodes / pods.total / pods.byPhase，
+        // 之前写的是 n.items 与 s.pods，取值永远是空 → KPI 全显示 "-"。
+        const nodes = n.nodes || [];
+        const readyNodes = nodes.filter((x) => x.ready === true).length;
+        const totalNodes = nodes.length || (s.nodes && s.nodes.total) || 0;
+        const podInfo = s.pods || {};
+        const byPhase = podInfo.byPhase || {};
+        const running = byPhase.Running ?? 0;
+
+        $("clusterKpi").innerHTML = [
+          kpi("节点 Ready", readyNodes + "/" + totalNodes, readyNodes === totalNodes ? "ok" : "err"),
+          kpi("Pod 总数", podInfo.total ?? "-"),
+          kpi("Running", running, "ok"),
+          kpi("异常 Pod", podInfo.abnormal ?? 0, (podInfo.abnormal ?? 0) === 0 ? "ok" : "err"),
+          kpi("累计重启", podInfo.totalRestarts ?? "-", (podInfo.totalRestarts ?? 0) === 0 ? "ok" : "warn"),
+          kpi("节点 CPU", m.available ? avgMetric(m.nodes, "cpuPercent") + "%" : "未就绪",
+            m.available ? "ok" : "warn"),
+          kpi("节点内存", m.available ? avgMetric(m.nodes, "memPercent") + "%" : "未就绪",
+            m.available ? "ok" : "warn")
+        ].join("");
+
+        const usage = {};
+        (m.nodes || []).forEach((x) => { usage[x.name] = x; });
+
+        $("clusterNodes").innerHTML = nodes.map((x) => {
+          const isReady = x.ready === true;
+          const roles = (x.roles || []).join(",") || "worker";
+          const u = usage[x.name];
+          const cpuTag = u
+            ? '<span class="tag ' + (u.cpuPercent >= 85 ? "err" : u.cpuPercent >= 60 ? "warn" : "ok") +
+              '">cpu ' + escapeHtml(u.cpuUsedHuman) + "/" + escapeHtml(u.cpuPercent + "%") + "</span>" +
+              '<span class="tag ' + (u.memPercent >= 85 ? "err" : u.memPercent >= 60 ? "warn" : "ok") +
+              '">mem ' + escapeHtml(u.memUsedHuman) + "/" + escapeHtml(u.memTotalHuman) + "</span>"
+            : "";
+          return '<div class="log-row"><div class="log-time">' + escapeHtml(isReady ? "Ready" : "NotReady") +
+            '</div><div class="log-body">' +
+            '<span class="tag ' + (isReady ? "" : "err") + '">' + escapeHtml(x.name) + "</span>" +
+            '<span class="tag">' + escapeHtml(roles) + "</span>" +
+            (x.kubelet ? '<span class="tag">' + escapeHtml(x.kubelet) + "</span>" : "") +
+            (x.kernel ? '<span class="tag">' + escapeHtml(x.kernel) + "</span>" : "") +
+            '<span class="tag">' + escapeHtml(x.cpu || "-") + "c/" + escapeHtml(x.memory || "-") + "</span>" +
+            cpuTag + "</div></div>";
+        }).join("") || '<div class="empty">无节点数据</div>';
+        st.innerHTML = "<strong>OK</strong>";
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+        $("clusterNodes").innerHTML = '<div class="empty err">' + escapeHtml(err.message || "") + "</div>";
+      }
+    }
+
+    // avgMetric：节点指标均值，用于顶部 KPI（避免只看单节点判断集群压力）
+    function avgMetric(list, field) {
+      if (!list || !list.length) return 0;
+      const sum = list.reduce((a, x) => a + (Number(x[field]) || 0), 0);
+      return Math.round((sum / list.length) * 10) / 10;
+    }
+
+    // ---------------------------------------------------------------- 重启自恢复体检
+    async function loadBootReadiness() {
+      const st = $("bootStatus");
+      st.textContent = "体检中…";
+      st.classList.remove("err");
+      try {
+        const d = await jget(K8S + "/boot-readiness");
+        const sum = d.summary || {};
+        const verdictClass = d.verdict === "ready" ? "ok" : d.verdict === "review" ? "warn" : "err";
+        $("bootKpi").innerHTML = [
+          kpi("结论", d.verdict || "-", verdictClass),
+          kpi("高危", sum.risksHigh ?? 0, (sum.risksHigh ?? 0) === 0 ? "ok" : "err"),
+          kpi("中危", sum.risksMedium ?? 0, (sum.risksMedium ?? 0) === 0 ? "ok" : "warn"),
+          kpi("低危", sum.risksLow ?? 0),
+          kpi("裸 Pod", sum.barePods ?? 0, (sum.barePods ?? 0) === 0 ? "ok" : "err"),
+          kpi("缩 0 工作负载", sum.zeroScaled ?? 0, (sum.zeroScaled ?? 0) === 0 ? "ok" : "warn")
+        ].join("");
+        $("bootChecks").innerHTML = (d.checks || []).map((c) => {
+          const cls = c.status === "pass" ? "ok" : c.status === "fail" ? "err" : c.status === "warn" ? "warn" : "";
+          return '<div class="log-row"><div class="log-time">' + escapeHtml((c.status || "").toUpperCase()) +
+            '</div><div class="log-body"><span class="tag">' + escapeHtml(c.id) + "</span>" +
+            '<span class="tag ' + cls + '">' + escapeHtml(c.desc || "") + "</span></div></div>";
+        }).join("") || '<div class="empty">无检查项</div>';
+        $("bootRisks").innerHTML = (d.risks || []).map((r) => {
+          const cls = r.severity === "high" ? "err" : r.severity === "medium" ? "warn" : "";
+          return '<div class="log-row"><div class="log-time">' + escapeHtml(r.severity || "-") +
+            '</div><div class="log-body">' +
+            '<span class="tag ' + cls + '">' + escapeHtml(r.kind) + "</span>" +
+            '<span class="tag">' + escapeHtml((r.namespace || "") + "/" + (r.name || "")) + "</span>" +
+            '<span class="tag">' + escapeHtml(r.risk) + "</span>" +
+            '<span class="tag">' + escapeHtml(r.detail || "") + "</span>" +
+            "</div></div>";
+        }).join("") || '<div class="empty">没有发现风险项</div>';
+        st.innerHTML = "<strong>OK</strong> " + (d.generatedAt || "");
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
+    // ---------------------------------------------------------------- Pod 资源用量
+    async function loadPodMetrics() {
+      const st = $("pmStatus");
+      st.textContent = "加载中…";
+      st.classList.remove("err");
+      try {
+        const ns = $("pmNs").value.trim();
+        const sort = $("pmSort").value;
+        const url = K8S + "/metrics/pods?sort=" + encodeURIComponent(sort) + "&limit=40" +
+          (ns ? "&namespace=" + encodeURIComponent(ns) : "");
+        const d = await jget(url);
+        if (d.available === false) {
+          $("pmList").innerHTML = '<div class="empty warn">metrics-server 未就绪：' +
+            escapeHtml(d.reason || "") + "</div>";
+          st.textContent = "不可用";
+          st.classList.add("err");
+          return;
+        }
+        $("pmList").innerHTML = (d.items || []).map((p) => {
+          return '<div class="log-row"><div class="log-time">' + escapeHtml(p.cpuUsedHuman) +
+            '</div><div class="log-body">' +
+            '<span class="tag">' + escapeHtml((p.namespace || "") + "/" + (p.name || "")) + "</span>" +
+            '<span class="tag">mem ' + escapeHtml(p.memUsedHuman) + "</span>" +
+            '<span class="tag">containers=' + escapeHtml(String(p.containers)) + "</span>" +
+            "</div></div>";
+        }).join("") || '<div class="empty">无数据</div>';
+        st.textContent = "返回 " + (d.returned ?? 0) + " / 共 " + (d.total ?? 0);
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
+    async function loadAbnormal() {
+      const st = $("abnStatus");
+      st.textContent = "加载中…";
+      st.classList.remove("err");
+      try {
+        const data = await jget(K8S + "/abnormal");
+        // 2026-12-28 修：k8s-manager 的字段是 pods / flapping / abnormal_pods / reason_breakdown，
+        // 旧代码读 data.items 与 data.abnormal，永远是空数组 → 页面永远显示「没有异常 Pod」。
+        const bad = data.pods || [];
+        const flap = data.flapping || [];
+        const showFlap = $("abnFlapping").checked;
+        const breakdown = data.reason_breakdown || {};
+        const breakdownText = Object.keys(breakdown)
+          .map((k) => k + "×" + breakdown[k]).join(" · ");
+        $("abnMeta").innerHTML = "状态 <strong>" + escapeHtml(data.status || "-") + "</strong>" +
+          " · 真实异常 <strong>" + (data.abnormal_pods ?? bad.length) + "</strong>" +
+          " · flapping " + (data.flapping_pods ?? flap.length) +
+          " · 异常节点 " + (data.abnormal_nodes ?? 0) +
+          (breakdownText ? " · 归类：" + escapeHtml(breakdownText) : "");
+        const rows = (showFlap ? bad.concat(flap) : bad).map((p) => {
+          const reasons = p.reason || p.lastReason || "";
+          return '<div class="log-row"><div class="log-time">' + escapeHtml(p.phase || "-") +
+            '</div><div class="log-body">' +
+            '<span class="tag">' + escapeHtml(p.namespace || "-") + "/" + escapeHtml(p.name || "-") + "</span>" +
+            '<span class="tag ' + (p.ready && p.ready.split("/")[0] === p.ready.split("/")[1] ? "" : "err") +
+            '">ready=' + escapeHtml(p.ready || "-") + "</span>" +
+            '<span class="tag">restarts=' + escapeHtml(String(p.restarts ?? 0)) + "</span>" +
+            (p.node ? '<span class="tag">' + escapeHtml(p.node) + "</span>" : "") +
+            (reasons ? '<span class="tag err">' + escapeHtml(reasons) + "</span>" : "") +
+            (p.flapping ? '<span class="tag warn">flapping</span>' : "") +
+            "</div></div>";
+        }).join("");
+        $("abnList").innerHTML = rows || '<div class="empty ok">没有异常 Pod</div>';
+        st.innerHTML = "<strong>OK</strong>";
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
+    async function loadWorkloads() {
+      const st = $("wlStatus");
+      st.textContent = "加载中…";
+      st.classList.remove("err");
+      try {
+        const kind = $("wlKind").value;
+        const ns = $("wlNs").value.trim();
+        const url = K8S + "/" + kind + (ns ? "?namespace=" + encodeURIComponent(ns) : "");
+        const data = await jget(url);
+        // 2026-12-28 修：接口返回 desired / ready 两个数字，
+        // 旧代码把 ready(数字) 直接 split("/") 会抛 TypeError，整页空白。
+        const items = data.items || [];
+        $("wlList").innerHTML = items.map((w) => {
+          const desired = Number(w.desired ?? 0);
+          const ready = Number(w.ready ?? 0);
+          const ok = desired > 0 && ready >= desired;
+          const cls = ok ? "ok" : desired === 0 ? "warn" : "err";
+          return '<div class="log-row"><div class="log-time">' + escapeHtml(ready + "/" + desired) +
+            '</div><div class="log-body">' +
+            '<span class="tag">' + escapeHtml(w.namespace || "-") + "/" + escapeHtml(w.name || "-") + "</span>" +
+            '<span class="tag ' + cls + '">' + escapeHtml(ok ? "healthy" : desired === 0 ? "scaled-0" : "degraded") + "</span>" +
+            (w.images && w.images.length
+              ? '<span class="tag">' + escapeHtml(w.images[0]) + "</span>" : "") +
+            (w.age ? '<span class="tag">' + escapeHtml(w.age) + "</span>" : "") +
+            "</div></div>";
+        }).join("") || '<div class="empty">无工作负载</div>';
+        const unhealthy = items.filter((w) => Number(w.desired ?? 0) > 0 && Number(w.ready ?? 0) < Number(w.desired ?? 0)).length;
+        st.textContent = kind + " count=" + items.length + (unhealthy ? " · 未就绪 " + unhealthy : "");
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
+    // 集群资源面板：按类型渲染不同字段
+    function renderK8sResource(kind, items) {
+      if (!items.length) return '<div class="empty">没有数据</div>';
+      return items.map((it) => {
+        const head = '<div class="log-row"><div class="log-time">' + escapeHtml(it.namespace || "-") +
+          '</div><div class="log-body">' +
+          '<span class="tag">' + escapeHtml(it.name || "-") + "</span>";
+        let body = "";
+        if (kind === "services") {
+          body = '<span class="tag">' + escapeHtml(it.type || "-") + "</span>" +
+            '<span class="tag">' + escapeHtml(it.clusterIp || "-") + "</span>" +
+            (it.externalIp ? '<span class="tag ok">' + escapeHtml(it.externalIp) + "</span>" : "") +
+            (it.ports || []).map((p) => '<span class="tag">' + escapeHtml(String(p.port)) +
+              (p.nodePort ? ":" + escapeHtml(String(p.nodePort)) : "") + "</span>").join("");
+        } else if (kind === "ingresses") {
+          body = '<span class="tag">' + escapeHtml(it.class || "-") + "</span>" +
+            (it.tls ? '<span class="tag ok">TLS</span>' : '<span class="tag warn">no-TLS</span>') +
+            (it.address ? '<span class="tag">' + escapeHtml(it.address) + "</span>" : "") +
+            (it.routes || []).map((r) => '<span class="tag">' + escapeHtml((r.host || "*") + (r.path || "/")) +
+              " → " + escapeHtml(r.service || "-") + "</span>").join("");
+        } else if (kind === "persistentvolumeclaims") {
+          body = '<span class="tag ' + (it.status === "Bound" ? "ok" : "err") + '">' + escapeHtml(it.status || "-") + "</span>" +
+            '<span class="tag">' + escapeHtml(it.capacity || "-") + "</span>" +
+            '<span class="tag">' + escapeHtml((it.accessModes || []).join(",") || "-") + "</span>" +
+            (it.storageClass ? '<span class="tag">' + escapeHtml(it.storageClass) + "</span>" : "");
+        } else if (kind === "hpa") {
+          body = '<span class="tag">' + escapeHtml(it.target || "-") + "</span>" +
+            '<span class="tag">' + escapeHtml(it.current + "/" + it.desired + " (min " + it.min + " max " + it.max + ")") + "</span>" +
+            (it.atMax ? '<span class="tag err">at-max</span>' : "") +
+            (it.metrics || []).map((m) => '<span class="tag">' + escapeHtml(m.resource || m.type) +
+              (m.utilization ? " " + escapeHtml(String(m.utilization)) + "%" : "") + "</span>").join("");
+        } else {
+          body = '<span class="tag">keys=' + escapeHtml(String(it.keyCount ?? 0)) + "</span>" +
+            (it.keys || []).slice(0, 6).map((k) => '<span class="tag">' + escapeHtml(k) + "</span>").join("");
+        }
+        return head + body + "</div></div>";
+      }).join("");
+    }
+
+    // ---------------------------------------------------------------- 端点健康
+    // ready=0 且有 selector → 该 Service 现在访问必然 503。
+    // 这是「Pod 全 Running 但页面打不开」最直接的解释，比翻 Pod 状态快。
+    async function loadEndpoints() {
+      const st = $("epStatus");
+      st.textContent = "检查中…";
+      st.classList.remove("err");
+      try {
+        const ns = $("epNs").value.trim();
+        const onlyEmpty = $("epFilter").value;
+        let url = K8S + "/endpoints?onlyEmpty=" + encodeURIComponent(onlyEmpty);
+        if (ns) url += "&namespace=" + encodeURIComponent(ns);
+        const d = await jget(url);
+        const items = d.items || [];
+        $("epKpi").innerHTML = [
+          kpi("Service 总数", d.total ?? items.length),
+          kpi("空端点", d.empty ?? 0, (d.empty ?? 0) === 0 ? "ok" : "err"),
+          kpi("部分未就绪", d.degraded ?? 0, (d.degraded ?? 0) === 0 ? "ok" : "warn"),
+          kpi("正常", Math.max(0, (d.total ?? items.length) - (d.empty ?? 0) - (d.degraded ?? 0)), "ok")
+        ].join("");
+        $("epList").innerHTML = items.map((s) => {
+          const cls = s.status === "empty" ? "err" : s.status === "degraded" ? "warn" : s.status === "ok" ? "ok" : "";
+          return '<div class="log-row"><div class="log-time">' + escapeHtml(s.ready + "/" + (s.ready + s.notReady)) +
+            '</div><div class="log-body">' +
+            '<span class="tag">' + escapeHtml((s.namespace || "") + "/" + (s.name || "")) + "</span>" +
+            '<span class="tag">' + escapeHtml(s.type || "-") + "</span>" +
+            '<span class="tag ' + cls + '">' + escapeHtml(s.status) + "</span>" +
+            (s.spreadNodes ? '<span class="tag">节点×' + escapeHtml(String(s.spreadNodes)) + "</span>" : "") +
+            (s.statusReason ? '<span class="tag ' + cls + '">' + escapeHtml(s.statusReason) + "</span>" : "") +
+            "</div></div>";
+        }).join("") || '<div class="empty ok">没有空端点</div>';
+        st.innerHTML = "<strong>OK</strong> " + escapeHtml(d.generated || "");
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
+    // ---------------------------------------------------------------- 存储健康
+    async function loadStorage() {
+      const st = $("stoStatus");
+      st.textContent = "检查中…";
+      st.classList.remove("err");
+      try {
+        const d = await jget(K8S + "/storage");
+        const pvc = d.pvc || {};
+        const lh = d.longhorn || {};
+        $("stoKpi").innerHTML = [
+          kpi("PVC 总数", pvc.total ?? 0),
+          kpi("未绑定 PVC", pvc.pending ?? 0, (pvc.pending ?? 0) === 0 ? "ok" : "err"),
+          kpi("Longhorn 卷", lh.total ?? 0),
+          kpi("卷不健康", lh.unhealthy ?? 0, (lh.unhealthy ?? 0) === 0 ? "ok" : "err"),
+          kpi("快照类", d.volumeSnapshotClasses ?? 0)
+        ].join("");
+        $("stoClasses").innerHTML = (pvc.byClass || []).map((c) => {
+          const full = c.bound === c.count;
+          return '<div class="log-row"><div class="log-time">' + escapeHtml(c.count + "") +
+            '</div><div class="log-body">' +
+            '<span class="tag">' + escapeHtml(c.class) + "</span>" +
+            '<span class="tag ' + (full ? "ok" : "warn") + '">bound ' + escapeHtml(c.bound + "/" + c.count) + "</span>" +
+            (c.reclaim ? '<span class="tag ' + (c.reclaim === "Delete" ? "warn" : "") + '">reclaim=' +
+              escapeHtml(c.reclaim) + "</span>" : "") +
+            "</div></div>";
+        }).join("") || '<div class="empty">无 PVC</div>';
+        if (lh.available === false) {
+          $("stoVolumes").innerHTML = '<div class="empty warn">Longhorn CRD 不可读：' +
+            escapeHtml(lh.reason || "") + "</div>";
+        } else {
+          $("stoVolumes").innerHTML = (lh.volumes || []).map((v) => {
+            return '<div class="log-row"><div class="log-time">' + escapeHtml(v.state || "-") +
+              '</div><div class="log-body">' +
+              '<span class="tag ' + (v.healthy ? "ok" : "err") + '">' + escapeHtml(v.robustness || "-") + "</span>" +
+              (v.pvc ? '<span class="tag">' + escapeHtml(v.pvc) + "</span>" : "") +
+              '<span class="tag">r' + escapeHtml(String(v.replicas)) + "</span>" +
+              '<span class="tag">' + escapeHtml(v.specSize || "-") + "</span>" +
+              (v.node ? '<span class="tag">' + escapeHtml(v.node) + "</span>" : "") +
+              "</div></div>";
+          }).join("") || '<div class="empty ok">没有 Longhorn 卷</div>';
+        }
+        st.innerHTML = "<strong>OK</strong> " + escapeHtml(d.generated || "");
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
+    // ---------------------------------------------------------------- 准入策略
+    async function loadPolicies() {
+      const st = $("polStatus");
+      st.textContent = "检查中…";
+      st.classList.remove("err");
+      try {
+        const d = await jget(K8S + "/policies");
+        const cp = d.clusterPolicies || {};
+        const rep = d.reports || {};
+        const vCls = d.verdict === "ok" ? "ok" : d.verdict === "watch" ? "warn" : "err";
+        $("polKpi").innerHTML = [
+          kpi("结论", d.verdict || "-", vCls),
+          kpi("策略数", cp.total ?? 0),
+          kpi("拦停风险", d.blockingRisk ?? 0, (d.blockingRisk ?? 0) === 0 ? "ok" : "err"),
+          kpi("违规 fail", rep.fail ?? 0, (rep.fail ?? 0) === 0 ? "ok" : "err"),
+          kpi("通过 pass", rep.pass ?? 0)
+        ].join("");
+        if (cp.available === false) {
+          $("polList").innerHTML = '<div class="empty warn">读不到 ClusterPolicy：' +
+            escapeHtml(cp.reason || "") + "</div>";
+        } else {
+          $("polList").innerHTML = (cp.items || []).map((p) => {
+            const cls = p.verdict === "blocking-risk" ? "err" : p.verdict === "watch" ? "warn" : "ok";
+            return '<div class="log-row"><div class="log-time">' + escapeHtml(p.action || "-") +
+              '</div><div class="log-body">' +
+              '<span class="tag">' + escapeHtml(p.name) + "</span>" +
+              '<span class="tag ' + cls + '">' + escapeHtml(p.verdict) + "</span>" +
+              '<span class="tag">rules=' + escapeHtml(String(p.rules)) + "</span>" +
+              '<span class="tag ' + (p.fails > 0 ? "err" : "") + '">fails=' + escapeHtml(String(p.fails)) + "</span>" +
+              "</div></div>";
+          }).join("") || '<div class="empty">没有 ClusterPolicy</div>';
+        }
+        st.innerHTML = "<strong>OK</strong> " + escapeHtml(d.generated || "");
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
+    // ---------------------------------------------------------------- 观测栈状态
+    // 观测入口页过去只有静态链接，链接是否活着没人验证。这里查每个入口背后的
+    // Service 端点，把「死链」标出来。
+    const OBSERVE_TARGETS = [
+      { label: "Grafana", ns: "monitoring", name: "kube-prometheus-stack-grafana", url: GRAFANA_BASE },
+      { label: "Prometheus", ns: "monitoring", name: "kube-prometheus-stack-prometheus", url: "" },
+      { label: "Alertmanager", ns: "monitoring", name: "kube-prometheus-stack-alertmanager", url: "https://alertmanager.jianggan.cn" },
+      { label: "Tempo", ns: "tracing", name: "tempo", url: "" },
+      { label: "VictoriaLogs", ns: "logging", name: "vls-victoria-logs-single-server", url: "" },
+      { label: "Hubble UI", ns: "kube-system", name: "hubble-ui", url: HUBBLE_URL },
+      { label: "Longhorn UI", ns: "longhorn-system", name: "longhorn-frontend", url: "https://longhorn.jianggan.cn" },
+      { label: "Argo Rollouts", ns: "argo-rollouts", name: "argo-rollouts-dashboard", url: "" },
+      { label: "Argo CD", ns: "argocd", name: "argocd-server", url: "https://argocd.jianggan.cn" }
+    ];
+
+    async function loadObserveStack() {
+      const st = $("obsStackStatus");
+      st.textContent = "检查中…";
+      st.classList.remove("err");
+      try {
+        const d = await jget(K8S + "/endpoints");
+        const map = {};
+        (d.items || []).forEach((s) => { map[s.namespace + "/" + s.name] = s; });
+        let dead = 0;
+        const rows = OBSERVE_TARGETS.map((t) => {
+          const key = t.ns + "/" + t.name;
+          const s = map[key];
+          let status = "missing";
+          let detail = "Service 不存在";
+          if (s) {
+            status = s.status;
+            detail = "ready=" + s.ready + " notReady=" + s.notReady +
+              (s.statusReason ? " · " + s.statusReason : "");
+          }
+          const cls = status === "ok" ? "ok" : status === "degraded" ? "warn" : "err";
+          if (status !== "ok") dead++;
+          const link = t.url
+            ? ' <a class="tag-link" href="' + escapeHtml(t.url) + '" target="_blank" rel="noopener">打开</a>'
+            : "";
+          return '<div class="log-row"><div class="log-time">' + escapeHtml(status) +
+            '</div><div class="log-body">' +
+            '<span class="tag ' + cls + '">' + escapeHtml(t.label) + "</span>" +
+            '<span class="tag">' + escapeHtml(key) + "</span>" +
+            '<span class="tag ' + cls + '">' + escapeHtml(detail) + "</span>" + link +
+            "</div></div>";
+        }).join("");
+        $("obsStackList").innerHTML = rows;
+        if (dead > 0) {
+          st.textContent = dead + " 个入口不可用";
+          st.classList.add("err");
+        } else {
+          st.innerHTML = "<strong>OK</strong> 全部入口有端点";
+        }
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
+    async function loadClusterResources() {
+      const st = $("rkStatus");
+      st.textContent = "加载中…";
+      st.classList.remove("err");
+      try {
+        const kind = $("rkKind").value;
+        const ns = $("rkNs").value.trim();
+        const url = K8S + "/" + kind + (ns ? "?namespace=" + encodeURIComponent(ns) : "");
+        const data = await jget(url);
+        const items = data.items || [];
+        $("rkList").innerHTML = renderK8sResource(kind, items);
+        st.textContent = kind + " count=" + items.length;
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+        $("rkList").innerHTML = '<div class="empty err">' + escapeHtml(err.message || "") + "</div>";
+      }
+    }
+
+    async function loadPodLogs() {
+      const st = $("plStatus");
+      const ns = $("plNs").value.trim();
+      const pod = $("plPod").value.trim();
+      if (!ns || !pod) {
+        st.textContent = "namespace 和 pod 必填";
+        st.classList.add("err");
+        return;
+      }
+      st.textContent = "拉取中…";
+      st.classList.remove("err");
+      $("plOut").textContent = "";
+      try {
+        let url = K8S + "/logs?namespace=" + encodeURIComponent(ns) + "&pod=" + encodeURIComponent(pod) +
+          "&tailLines=" + encodeURIComponent($("plTail").value.trim() || "200");
+        const c = $("plContainer").value.trim();
+        if (c) url += "&container=" + encodeURIComponent(c);
+        if ($("plPrev").checked) url += "&previous=true";
+        const res = await apiFetch(url);
+        const text = await res.text();
+        if (!res.ok) throw new Error(text.slice(0, 300) || ("HTTP " + res.status));
+        $("plOut").textContent = text || "（日志为空）";
+        st.textContent = "OK · " + (text ? text.split("\n").length : 0) + " 行";
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+        $("plOut").textContent = err.message || String(err);
+      }
+    }
+
+    async function loadPlatformServices() {
+      const st = $("svcStatus");      st.textContent = "加载中…";
+      st.classList.remove("err");
+      try {
+        const data = await jget(PLATFORM_SERVICES);
+        $("svcKpi").innerHTML = [
+          kpi("在线", data.up ?? 0, (data.up ?? 0) > 0 ? "ok" : "err"),
+          kpi("离线", data.down ?? 0, (data.down ?? 0) === 0 ? "ok" : "err"),
+          kpi("路由总数", data.total ?? 0)
+        ].join("");
+        $("svcList").innerHTML = (data.services || []).map((s) => {
+          return '<div class="log-row"><div class="log-time">' + escapeHtml(s.ok ? "UP" : "DOWN") +
+            '</div><div class="log-body">' +
+            '<span class="tag ' + (s.ok ? "" : "err") + '">' + escapeHtml(s.prefix) + "</span>" +
+            '<span class="tag">' + escapeHtml(s.upstream || "-") + "</span>" +
+            '<span class="tag">' + escapeHtml(String(s.latencyMs ?? "-")) + "ms</span>" +
+            (s.error ? '<span class="tag err">' + escapeHtml(s.error) + "</span>" : "") +
+            "</div></div>";
+        }).join("") || '<div class="empty">无路由</div>';
+        st.innerHTML = "<strong>OK</strong>";
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
+    async function submitTask() {
+      const st = $("taskStatus");
+      st.textContent = "提交中…";
+      st.classList.remove("err");
+      try {
+        let payload = {};
+        const raw = $("taskPayload").value.trim();
+        if (raw) {
+          try { payload = JSON.parse(raw); } catch (e) { throw new Error("参数不是合法 JSON"); }
+        }
+        const body = { kind: $("taskKind").value, payload };
+        const cron = $("taskCron").value.trim();
+        const url = cron ? WORKER + "/schedules" : WORKER + "/tasks";
+        if (cron) body.cron = cron;
+        const res = await fetch(url, {
+          method: "POST",
+          headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+          body: JSON.stringify(body)
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.message || data.error || ("HTTP " + res.status));
+        st.textContent = "已提交 " + (data.id || data.task?.id || "");
+        await loadTasks();
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
+    async function loadTasks() {
+      const st = $("taskStatus");
+      try {
+        const data = await jget(WORKER + "/tasks");
+        const items = data.items || [];
+        $("taskList").innerHTML = items.map((t) => {
+          return '<div class="log-row"><div class="log-time">' + escapeHtml(t.status || "-") +
+            '</div><div class="log-body">' +
+            '<span class="tag">' + escapeHtml(t.kind || "-") + "</span>" +
+            '<span class="tag">' + escapeHtml((t.id || "").slice(0, 8)) + "</span>" +
+            (t.cron ? '<span class="tag">cron=' + escapeHtml(t.cron) + "</span>" : "") +
+            (t.error ? '<span class="tag err">' + escapeHtml(t.error) + "</span>" : "") +
+            "</div></div>";
+        }).join("") || '<div class="empty">无任务</div>';
+        st.innerHTML = "<strong>OK</strong> count=" + items.length;
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
+    async function loadTaskStats() {
+      try {
+        const data = await jget(WORKER + "/stats");
+        $("taskStats").textContent = "统计: " + JSON.stringify(data);
+      } catch (err) {
+        $("taskStats").textContent = err.message || String(err);
+      }
+    }
+
+    async function loadNotifyChannels() {
+      const st = $("ntfStatus");
+      st.textContent = "加载中…";
+      try {
+        const data = await jget(NOTIFY + "/channels");
+        const items = data.items || data.channels || [];
+        $("ntfList").innerHTML = items.map((c) => {
+          return '<div class="log-row"><div class="log-time">' + escapeHtml(c.kind || c.type || "-") +
+            '</div><div class="log-body">' +
+            '<span class="tag">' + escapeHtml(c.name || "-") + "</span>" +
+            '<span class="tag">' + escapeHtml(c.url || "<redacted>") + "</span>" +
+            (c.enabled === false ? '<span class="tag err">disabled</span>' : "") +
+            "</div></div>";
+        }).join("") || '<div class="empty">未配置渠道</div>';
+        st.innerHTML = "<strong>OK</strong>";
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
+    async function loadNotifyHistory() {
+      const st = $("ntfStatus");
+      try {
+        const data = await jget(NOTIFY + "/history");
+        const items = data.items || [];
+        $("ntfList").innerHTML = items.map((h) => {
+          return '<div class="log-row"><div class="log-time">' + escapeHtml(h.time || "-") +
+            '</div><div class="log-body">' +
+            '<span class="tag">' + escapeHtml(h.channel || "-") + "</span>" +
+            '<span class="tag ' + (h.ok ? "" : "err") + '">' + escapeHtml(h.ok ? "sent" : "failed") + "</span>" +
+            '<span class="tag">' + escapeHtml(String(h.status ?? "")) + "</span>" +
+            (h.error ? '<span class="tag err">' + escapeHtml(h.error) + "</span>" : "") +
+            "</div></div>";
+        }).join("") || '<div class="empty">无发送记录</div>';
+        st.innerHTML = "<strong>OK</strong> count=" + items.length;
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
+    function authHeaders() {
+      const t = localStorage.getItem(TOKEN_KEY);
+      return t ? { Authorization: "Bearer " + t } : {};
+    }
+
+    async function doLogin() {
+      const st = $("authStatus");
+      st.textContent = "登录中…";
+      st.classList.remove("err");
+      try {
+        const res = await fetch(AUTH + "/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username: $("authUser").value.trim(), password: $("authPass").value })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.message || data.error || ("HTTP " + res.status));
+        localStorage.setItem(TOKEN_KEY, data.token);
+        $("authPass").value = "";
+        $("authOut").textContent = JSON.stringify({ token: (data.token || "").slice(0, 24) + "…", user: data.user, expires_at: data.expires_at }, null, 2);
+        st.innerHTML = "<strong>已登录</strong>";
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
+    async function doMe() {
+      const st = $("authStatus");
+      try {
+        const data = await jget(AUTH + "/me");
+        $("authOut").textContent = JSON.stringify(data, null, 2);
+        st.innerHTML = "<strong>OK</strong>";
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
+    async function doUsers() {
+      try {
+        const data = await jget(AUTH + "/users");
+        $("authOut").textContent = JSON.stringify(data, null, 2);
+        $("authStatus").innerHTML = "<strong>OK</strong>";
+      } catch (err) {
+        $("authStatus").textContent = err.message || String(err);
+        $("authStatus").classList.add("err");
+      }
+    }
+
+    async function doRoles() {
+      try {
+        const data = await jget(AUTHZ + "/roles");
+        $("authOut").textContent = JSON.stringify(data, null, 2);
+        $("authStatus").innerHTML = "<strong>OK</strong>";
+      } catch (err) {
+        $("authStatus").textContent = err.message || String(err);
+        $("authStatus").classList.add("err");
+      }
+    }
+
+    $("btnCluster").addEventListener("click", loadCluster);
+    $("btnAbnormal").addEventListener("click", loadAbnormal);
+    $("abnFlapping").addEventListener("change", loadAbnormal);
+    $("btnWorkloads").addEventListener("click", loadWorkloads);
+    $("btnBoot").addEventListener("click", loadBootReadiness);
+    $("btnPodMetric").addEventListener("click", loadPodMetrics);
+    $("pmSort").addEventListener("change", loadPodMetrics);
+    $("btnEndpoints").addEventListener("click", loadEndpoints);
+    $("epFilter").addEventListener("change", loadEndpoints);
+    $("btnStorage").addEventListener("click", loadStorage);
+    $("btnPolicies").addEventListener("click", loadPolicies);
+    $("btnObserveStack").addEventListener("click", loadObserveStack);
+    $("btnResK8s").addEventListener("click", loadClusterResources);
+    $("rkKind").addEventListener("change", loadClusterResources);
+    $("btnPodLogs").addEventListener("click", loadPodLogs);
+    $("btnServices").addEventListener("click", loadPlatformServices);
+    $("btnTaskSubmit").addEventListener("click", submitTask);
+    $("btnTaskList").addEventListener("click", loadTasks);
+    $("btnTaskStats").addEventListener("click", loadTaskStats);
+    $("btnNotifyChannels").addEventListener("click", loadNotifyChannels);
+    $("btnNotifyHistory").addEventListener("click", loadNotifyHistory);
+    $("btnLogin").addEventListener("click", doLogin);
+    $("btnMe").addEventListener("click", doMe);
+    $("btnUsers").addEventListener("click", doUsers);
+    $("btnRoles").addEventListener("click", doRoles);
+    $("btnLogout").addEventListener("click", () => {
+      localStorage.removeItem(TOKEN_KEY);
+      $("authOut").textContent = "已清除本地 token";
+    });
 
     const sp = new URLSearchParams(location.search);
     ["namespace", "pod", "container", "q", "trace_id", "limit"].forEach((k) => {

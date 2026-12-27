@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestJenkinsBuildNumber(t *testing.T) {
@@ -86,6 +87,41 @@ func TestMemoryReleaseRecordStore(t *testing.T) {
 	}
 	if got.ID != record.ID {
 		t.Fatalf("got.ID = %q, want %q", got.ID, record.ID)
+	}
+}
+
+// TestDegradingStoreFallsBackToMemory 覆盖「集群重启时 Postgres 未就绪」的分支：
+// DSN 指向一个必然连不上的地址，期望 NewDegradingReleaseRecordStore 不 panic、
+// 且仍能读写（退化为内存），Source() 报 memory。
+func TestDegradingStoreFallsBackToMemory(t *testing.T) {
+	// 127.0.0.1:1 基本不可能有 postgres 监听，connect 会立刻被拒绝
+	t.Setenv("RELEASE_RECORD_DATABASE_URL", "postgres://u:p@127.0.0.1:1/db?sslmode=disable")
+	t.Setenv("POSTGRES_DSN", "")
+
+	start := time.Now()
+	store := newReleaseRecordStore()
+	if elapsed := time.Since(start); elapsed > 20*time.Second {
+		t.Fatalf("newReleaseRecordStore() blocked %v at startup, want < 20s (冷启动不能拖住 readiness)", elapsed)
+	}
+
+	if got := store.Source(); got != "memory" {
+		t.Fatalf("store.Source() = %q, want memory（Postgres 不可用时应降级）", got)
+	}
+
+	record, err := store.Save(context.Background(), ReleaseRecord{
+		AppName:  "cloudops-cicd",
+		ImageTag: "main-99",
+		Status:   "succeeded",
+	})
+	if err != nil {
+		t.Fatalf("degraded store.Save() error = %v", err)
+	}
+	got, ok, err := store.Get(context.Background(), record.ID)
+	if err != nil || !ok {
+		t.Fatalf("degraded store.Get() ok=%v err=%v", ok, err)
+	}
+	if got.ImageTag != "main-99" {
+		t.Fatalf("got.ImageTag = %q, want main-99", got.ImageTag)
 	}
 }
 

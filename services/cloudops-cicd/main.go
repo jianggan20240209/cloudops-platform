@@ -1214,6 +1214,18 @@ func loadReleaseRecords(ctx context.Context, app AppSummary) []ReleaseRecord {
 	return records
 }
 
+// newReleaseRecordStore 决定发布记录落在 Postgres 还是内存。
+//
+// 2026-12-28 行为变更（集群重启自恢复）：
+// 旧实现里 Postgres 连不上就 log.Fatalf 直接退出进程，于是「集群整体重启」时
+// cloudops-cicd 会比 cloudops-cicd-postgres 先起来，连 10 次（30s）失败后自杀，
+// 被 kubelet 反复重启，实测冷启动阶段 restarts=15。虽然最终能恢复，但会制造
+// CrashLoopBackOff 噪声，也会让 PDB 在启动窗口内失去意义。
+//
+// 新策略：一旦 DSN 配置了但连不上，先退化成内存存储把进程拉起来（保持服务可用），
+// 同时启动后台补连 goroutine，连上后自动切回 Postgres。
+// 代价：冷启动窗口内写入的发布记录只存在内存里（重启会丢），这是有意的取舍——
+// 宁可丢几条审计记录，也不要整个服务在重启窗口不可用。
 func newReleaseRecordStore() ReleaseRecordStore {
 	dsn := firstNonEmpty(os.Getenv("RELEASE_RECORD_DATABASE_URL"), os.Getenv("POSTGRES_DSN"))
 	if strings.TrimSpace(dsn) == "" {
@@ -1221,8 +1233,23 @@ func newReleaseRecordStore() ReleaseRecordStore {
 		return NewMemoryReleaseRecordStore()
 	}
 
+	// 冷启动阶段给 Postgres 一个短窗口（3 次 / 9s），不拖慢 Pod 就绪。
+	// 集群整体重启时 StatefulSet 的 postgres 往往比本服务晚几十秒就绪。
+	if store, err := dialPostgresStore(dsn, 3); err == nil {
+		log.Printf("release record store=postgres")
+		return store
+	} else {
+		log.Printf("postgres release record store not ready at startup (%v), degrading to memory and retrying in background", err)
+	}
+
+	degraded := NewDegradingReleaseRecordStore(dsn)
+	return degraded
+}
+
+// dialPostgresStore 按次数重试打开并初始化 Postgres store。
+func dialPostgresStore(dsn string, attempts int) (*PostgresReleaseRecordStore, error) {
 	var lastErr error
-	for attempt := 1; attempt <= 10; attempt++ {
+	for attempt := 1; attempt <= attempts; attempt++ {
 		db, err := sql.Open("postgres", dsn)
 		if err != nil {
 			lastErr = err
@@ -1251,13 +1278,68 @@ func newReleaseRecordStore() ReleaseRecordStore {
 			continue
 		}
 		cancel()
-
-		log.Printf("release record store=postgres")
-		return store
+		return store, nil
 	}
+	return nil, lastErr
+}
 
-	log.Fatalf("postgres release record store is configured but unavailable: %v", lastErr)
-	return nil
+// DegradingReleaseRecordStore 在 Postgres 不可用时先写内存，后台补连成功后切回。
+// 需要保证并发安全：请求 goroutine 读 active，后台 goroutine 写 active。
+type DegradingReleaseRecordStore struct {
+	dsn    string
+	mu     sync.RWMutex
+	active ReleaseRecordStore
+	pgsql  ReleaseRecordStore
+}
+
+func NewDegradingReleaseRecordStore(dsn string) *DegradingReleaseRecordStore {
+	s := &DegradingReleaseRecordStore{dsn: dsn, active: NewMemoryReleaseRecordStore()}
+	go s.recoverLoop()
+	return s
+}
+
+// recoverLoop 每 15s 试一次，最多试 40 次（约 10 分钟），成功后停止。
+// 集群重启场景下 Postgres 通常 1-3 分钟内就绪，10 分钟足够覆盖。
+func (s *DegradingReleaseRecordStore) recoverLoop() {
+	for attempt := 1; attempt <= 40; attempt++ {
+		time.Sleep(15 * time.Second)
+		store, err := dialPostgresStore(s.dsn, 1)
+		if err != nil {
+			if attempt%4 == 0 {
+				log.Printf("postgres release record store still unavailable (attempt %d): %v", attempt, err)
+			}
+			continue
+		}
+		s.mu.Lock()
+		s.pgsql = store
+		s.active = store
+		s.mu.Unlock()
+		log.Printf("release record store recovered to postgres")
+		return
+	}
+	log.Printf("postgres release record store did not recover within ~10min, staying in memory mode")
+}
+
+func (s *DegradingReleaseRecordStore) current() ReleaseRecordStore {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.active
+}
+
+func (s *DegradingReleaseRecordStore) Save(ctx context.Context, record ReleaseRecord) (ReleaseRecord, error) {
+	return s.current().Save(ctx, record)
+}
+
+func (s *DegradingReleaseRecordStore) ListByApp(ctx context.Context, appName string) ([]ReleaseRecord, error) {
+	return s.current().ListByApp(ctx, appName)
+}
+
+func (s *DegradingReleaseRecordStore) Get(ctx context.Context, id string) (ReleaseRecord, bool, error) {
+	return s.current().Get(ctx, id)
+}
+
+func (s *DegradingReleaseRecordStore) Source() string {
+	return s.current().Source()
 }
 
 func NewMemoryReleaseRecordStore() *MemoryReleaseRecordStore {
