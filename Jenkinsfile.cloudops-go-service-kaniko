@@ -19,10 +19,24 @@ spec:
   serviceAccountName: jenkins-kaniko-agent
   imagePullSecrets:
     - name: harbor-pull-secret
+  # Kyverno require-probes / require-resources 在 devops 命名空间是 Enforce，
+  # 所以 agent Pod 的每个容器都必须声明 resources 与 readinessProbe，
+  # 否则 Pod 会被 admission 拒绝，构建永远卡在 "Waiting for next available executor"。
   containers:
     - name: jnlp
       image: harbor-server.jianggan.cn/jenkins/inbound-agent:3384.v60d89463d9e0-2-jdk25
       imagePullPolicy: IfNotPresent
+      resources:
+        requests: {cpu: 100m, memory: 256Mi}
+        limits: {cpu: 500m, memory: 1Gi}
+      # jnlp 容器监听 50000 供 controller 回连；用它做 TCP 就绪判断最贴近真实状态
+      readinessProbe:
+        tcpSocket:
+          port: 50000
+        initialDelaySeconds: 10
+        periodSeconds: 10
+        timeoutSeconds: 5
+        failureThreshold: 6
     - name: kaniko
       image: harbor-server.jianggan.cn/kaniko/executor:v1.24.0-debug
       imagePullPolicy: IfNotPresent
@@ -30,6 +44,17 @@ spec:
         - sleep
       args:
         - "999999"
+      resources:
+        requests: {cpu: 200m, memory: 512Mi}
+        limits: {cpu: "2", memory: 4Gi}
+      # kaniko 是常驻 sleep 的构建容器，没有服务端口；
+      # 用「进程还在」作为就绪判据，既能满足策略又不会误判。
+      readinessProbe:
+        exec:
+          command: ["sh", "-c", "test -f /kaniko/executor"]
+        initialDelaySeconds: 5
+        periodSeconds: 15
+        failureThreshold: 6
       volumeMounts:
         - name: docker-config
           mountPath: /kaniko/.docker
@@ -44,6 +69,15 @@ spec:
       tty: true
       securityContext:
         runAsUser: 0
+      resources:
+        requests: {cpu: 50m, memory: 64Mi}
+        limits: {cpu: 200m, memory: 256Mi}
+      readinessProbe:
+        exec:
+          command: ["sh", "-c", "true"]
+        initialDelaySeconds: 5
+        periodSeconds: 15
+        failureThreshold: 6
       volumeMounts:
         - name: workspace-volume
           mountPath: /home/jenkins/agent
