@@ -29,6 +29,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -93,6 +94,7 @@ type worker struct {
 	// 内置任务之间的依赖地址
 	k8sMgrURL string
 	notifyURL string
+	authURL   string
 }
 
 func main() {
@@ -112,6 +114,7 @@ func main() {
 		stopCh:     make(chan struct{}),
 		k8sMgrURL:  strings.TrimRight(env("K8S_MANAGER_URL", "http://cloudops-k8s-manager.cloudops-dev.svc.cluster.local:8080"), "/"),
 		notifyURL:  strings.TrimRight(env("NOTIFY_URL", "http://cloudops-notify.cloudops-dev.svc.cluster.local:8080"), "/"),
+		authURL:    strings.TrimRight(env("AUTH_URL", "http://cloudops-auth.cloudops-dev.svc.cluster.local:8080"), "/"),
 	}
 
 	for i := 0; i < concurrency; i++ {
@@ -215,10 +218,365 @@ func (w *worker) runTask(ctx context.Context, t *Task) (string, error) {
 		return w.doNotify(ctx, t.Params)
 	case "noop":
 		return "ok", nil
+	case "assert_http":
+		return w.doAssertHTTP(ctx, t.Params)
+	case "k8s_workload_scale":
+		return w.doWorkloadScale(ctx, t.Params)
+	case "k8s_workload_restart":
+		return w.doWorkloadRestart(ctx, t.Params)
+	case "k8s_cleanup_completed":
+		return w.doCleanupCompleted(ctx, t.Params)
+	case "k8s_wait_healthy":
+		return w.doWaitHealthy(ctx, t.Params)
+	case "http_health_probe_all":
+		return w.doHealthProbeAll(ctx)
 	default:
-		return "", fmt.Errorf("unknown task kind %q (allowed: http_call, k8s_abnormal_scan, notify, noop)", t.Kind)
+		return "", fmt.Errorf("unknown task kind %q (allowed: %s)", t.Kind, strings.Join(knownKinds(), ", "))
 	}
 }
+
+// doAssertHTTP 对目标做「期望值断言」，适合当巡检/冒烟用例：
+// 不只看 HTTP 200，还能校验响应体必须含/不含某些字符串，或 JSON 字段取值。
+// params:
+//
+//	url            必填
+//	method         默认 GET
+//	body           可选请求体
+//	expectStatus   期望状态码，默认 200（可用逗号分隔多个，如 "200,204"）
+//	expectContains 响应体必须包含的子串（逗号分隔，全部命中才算通过）
+//	expectNotContains 响应体不得包含的子串
+//	timeoutSeconds 默认 15
+func (w *worker) doAssertHTTP(ctx context.Context, p map[string]string) (string, error) {
+	rawURL := strings.TrimSpace(p["url"])
+	if rawURL == "" {
+		return "", fmt.Errorf("assert_http requires params.url")
+	}
+	method := strings.ToUpper(defaultIfEmpty(p["method"], http.MethodGet))
+	var body io.Reader
+	if b := p["body"]; b != "" {
+		body = strings.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, body)
+	if err != nil {
+		return "", err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := w.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+
+	allowed := map[int]bool{http.StatusOK: true}
+	if spec := strings.TrimSpace(p["expectStatus"]); spec != "" {
+		allowed = map[int]bool{}
+		for _, part := range strings.Split(spec, ",") {
+			if n, convErr := strconv.Atoi(strings.TrimSpace(part)); convErr == nil {
+				allowed[n] = true
+			}
+		}
+	}
+	if !allowed[resp.StatusCode] {
+		return "", fmt.Errorf("status mismatch: got %d, want %v", resp.StatusCode, keysOfInt(allowed))
+	}
+
+	text := string(raw)
+	if spec := p["expectContains"]; spec != "" {
+		for _, want := range splitCSV(spec) {
+			if !strings.Contains(text, want) {
+				return "", fmt.Errorf("body missing expected substring %q (status %d, %d bytes)", want, resp.StatusCode, len(raw))
+			}
+		}
+	}
+	if spec := p["expectNotContains"]; spec != "" {
+		for _, bad := range splitCSV(spec) {
+			if strings.Contains(text, bad) {
+				return "", fmt.Errorf("body contains forbidden substring %q", bad)
+			}
+		}
+	}
+	return fmt.Sprintf("assert_http ok: status=%d bytes=%d", resp.StatusCode, len(raw)), nil
+}
+
+// doWorkloadScale 通过 cloudops-k8s-manager 调整副本数。
+// 注意：这是「变更类」动作，Worker 侧只负责按已审批的参数执行，
+// 风险由调用方（人工/审批流）承担。
+// params: namespace, kind(deployment|statefulset), name, replicas
+func (w *worker) doWorkloadScale(ctx context.Context, p map[string]string) (string, error) {
+	ns := strings.TrimSpace(p["namespace"])
+	name := strings.TrimSpace(p["name"])
+	kind := defaultIfEmpty(strings.ToLower(p["kind"]), "deployment")
+	if ns == "" || name == "" {
+		return "", fmt.Errorf("k8s_workload_scale requires params.namespace and params.name")
+	}
+	replicas, err := strconv.Atoi(strings.TrimSpace(p["replicas"]))
+	if err != nil || replicas < 0 {
+		return "", fmt.Errorf("k8s_workload_scale requires params.replicas as non-negative integer")
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"namespace": ns, "kind": kind, "name": name, "replicas": replicas,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.k8sMgrURL+"/api/v1/k8s/workloads/scale", bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := w.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("k8s-manager unreachable: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("scale http %d: %s", resp.StatusCode, truncate(string(raw), 300))
+	}
+	return fmt.Sprintf("scale %s/%s/%s -> %d replicas (http %d)", kind, ns, name, replicas, resp.StatusCode), nil
+}
+
+// doWorkloadRestart 触发滚动重启（等价 kubectl rollout restart）。
+// params: namespace, kind, name
+func (w *worker) doWorkloadRestart(ctx context.Context, p map[string]string) (string, error) {
+	ns := strings.TrimSpace(p["namespace"])
+	name := strings.TrimSpace(p["name"])
+	kind := defaultIfEmpty(strings.ToLower(p["kind"]), "deployment")
+	if ns == "" || name == "" {
+		return "", fmt.Errorf("k8s_workload_restart requires params.namespace and params.name")
+	}
+	payload, _ := json.Marshal(map[string]any{"namespace": ns, "kind": kind, "name": name})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.k8sMgrURL+"/api/v1/k8s/workloads/restart", bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := w.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("k8s-manager unreachable: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("restart http %d: %s", resp.StatusCode, truncate(string(raw), 300))
+	}
+	return fmt.Sprintf("rollout restart %s/%s/%s (http %d)", kind, ns, name, resp.StatusCode), nil
+}
+
+// doCleanupCompleted 删除命名空间里处于 Succeeded 的已完成 Pod，
+// 用于清理 CronJob/Job 残留，避免 Pod 数持续堆积。
+// params: namespace（默认 cloudops-dev）, olderThanMinutes（默认 60）
+func (w *worker) doCleanupCompleted(ctx context.Context, p map[string]string) (string, error) {
+	ns := defaultIfEmpty(strings.TrimSpace(p["namespace"]), "cloudops-dev")
+	olderThan := 60
+	if v := strings.TrimSpace(p["olderThanMinutes"]); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			olderThan = n
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, w.k8sMgrURL+"/api/v1/k8s/pods?namespace="+urlQuery(ns), nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := w.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("k8s-manager unreachable: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("list pods http %d: %s", resp.StatusCode, truncate(string(raw), 300))
+	}
+
+	var parsed struct {
+		Items []struct {
+			Name     string `json:"name"`
+			Phase    string `json:"phase"`
+			AgeHours int    `json:"ageHours"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", fmt.Errorf("parse pods: %w", err)
+	}
+	cutoffHours := olderThan / 60
+	deleted := 0
+	for _, it := range parsed.Items {
+		if it.Phase != "Succeeded" || it.AgeHours < cutoffHours {
+			continue
+		}
+		delPayload, _ := json.Marshal(map[string]any{"namespace": ns, "name": it.Name})
+		delReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, w.k8sMgrURL+"/api/v1/k8s/pods/delete", bytes.NewReader(delPayload))
+		if reqErr != nil {
+			continue
+		}
+		delReq.Header.Set("Content-Type", "application/json")
+		delResp, delErr := w.httpClient.Do(delReq)
+		if delErr != nil {
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(delResp.Body, 4096))
+		_ = delResp.Body.Close()
+		if delResp.StatusCode < 400 {
+			deleted++
+		}
+	}
+	return fmt.Sprintf("cleanup %s: deleted %d completed pods older than %dmin", ns, deleted, olderThan), nil
+}
+
+// doWaitHealthy 轮询等待某个工作负载全部副本就绪，用于发布后验证。
+// params: namespace, kind, name, timeoutSeconds(默认120), intervalSeconds(默认5)
+func (w *worker) doWaitHealthy(ctx context.Context, p map[string]string) (string, error) {
+	ns := strings.TrimSpace(p["namespace"])
+	name := strings.TrimSpace(p["name"])
+	if ns == "" || name == "" {
+		return "", fmt.Errorf("k8s_wait_healthy requires params.namespace and params.name")
+	}
+	timeout := 120
+	if v := strings.TrimSpace(p["timeoutSeconds"]); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			timeout = n
+		}
+	}
+	interval := 5
+	if v := strings.TrimSpace(p["intervalSeconds"]); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			interval = n
+		}
+	}
+	deadline := time.Now().Add(time.Duration(timeout) * time.Second)
+	lastDesc := "no data"
+	for {
+		desc, ready, err := w.checkDeploymentReady(ctx, ns, name)
+		if err == nil {
+			lastDesc = desc
+			if ready {
+				return fmt.Sprintf("healthy: %s", desc), nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return "", fmt.Errorf("timeout after %ds waiting for %s/%s: %s", timeout, ns, name, lastDesc)
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(time.Duration(interval) * time.Second):
+		}
+	}
+}
+
+// checkDeploymentReady 返回 (描述, 是否全就绪, 错误)
+func (w *worker) checkDeploymentReady(ctx context.Context, ns, name string) (string, bool, error) {
+	u := w.k8sMgrURL + "/api/v1/k8s/deployments?namespace=" + urlQuery(ns)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return "", false, err
+	}
+	resp, err := w.httpClient.Do(req)
+	if err != nil {
+		return "", false, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode >= 400 {
+		return "", false, fmt.Errorf("http %d", resp.StatusCode)
+	}
+	var parsed struct {
+		Items []struct {
+			Name      string `json:"name"`
+			Ready     string `json:"ready"`
+			Available int    `json:"availableReplicas"`
+			Replicas  int    `json:"replicas"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", false, err
+	}
+	for _, it := range parsed.Items {
+		if it.Name != name {
+			continue
+		}
+		desc := fmt.Sprintf("replicas=%d available=%d ready=%s", it.Replicas, it.Available, it.Ready)
+		return desc, it.Replicas > 0 && it.Available == it.Replicas, nil
+	}
+	return "deployment not found", false, nil
+}
+
+// doHealthProbeAll 巡检 CloudOps 平台所有后端服务的 /healthz，
+// 汇总成一个字符串；任一不可用即返回错误，便于当成定时巡检任务。
+func (w *worker) doHealthProbeAll(ctx context.Context) (string, error) {
+	targets := map[string]string{
+		"auth":        w.authURL,
+		"k8s-manager": w.k8sMgrURL,
+		"notify":      w.notifyURL,
+	}
+	type res struct {
+		name   string
+		status int
+		err    error
+	}
+	ch := make(chan res, len(targets))
+	for name, base := range targets {
+		go func(name, base string) {
+			if strings.TrimSpace(base) == "" {
+				ch <- res{name: name, err: fmt.Errorf("url not configured")}
+				return
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/healthz", nil)
+			if err != nil {
+				ch <- res{name: name, err: err}
+				return
+			}
+			resp, err := w.httpClient.Do(req)
+			if err != nil {
+				ch <- res{name: name, err: err}
+				return
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			ch <- res{name: name, status: resp.StatusCode}
+		}(name, base)
+	}
+	parts := make([]string, 0, len(targets))
+	failed := 0
+	for i := 0; i < len(targets); i++ {
+		r := <-ch
+		if r.err != nil {
+			parts = append(parts, fmt.Sprintf("%s=ERR(%s)", r.name, r.err))
+			failed++
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s=%d", r.name, r.status))
+		if r.status != http.StatusOK {
+			failed++
+		}
+	}
+	sort.Strings(parts)
+	if failed > 0 {
+		return "", fmt.Errorf("%d/%d unhealthy: %s", failed, len(targets), strings.Join(parts, " "))
+	}
+	return "all healthy: " + strings.Join(parts, " "), nil
+}
+
+// splitCSV 拆分逗号列表并去掉空项与首尾空格。
+func splitCSV(s string) []string {
+	out := make([]string, 0, 4)
+	for _, part := range strings.Split(s, ",") {
+		if v := strings.TrimSpace(part); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func keysOfInt(m map[int]bool) []int {
+	out := make([]int, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Ints(out)
+	return out
+}
+
 
 func (w *worker) doHTTPCall(ctx context.Context, p map[string]string) (string, error) {
 	method := strings.ToUpper(p["method"])
@@ -770,12 +1128,19 @@ func (w *worker) kindsHandler(rw http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(rw, http.StatusOK, envelope{
 		"kinds": []envelope{
-			{"kind": "http_call", "params": "url, method(默认GET), body", "desc": "调用任意 HTTP 接口"},
-			{"kind": "k8s_abnormal_scan", "params": "(无)", "desc": "调用 cloudops-k8s-manager 扫描异常 Pod/节点"},
-			{"kind": "notify", "params": "channel, title, text, level, dedupKey", "desc": "通过 cloudops-notify 发消息"},
-			{"kind": "noop", "params": "(无)", "desc": "空任务，用于验证队列与调度"},
+			{"kind": "http_call", "params": "url, method(默认GET), body", "desc": "调用任意 HTTP 接口（只看状态码）", "mutating": false},
+			{"kind": "assert_http", "params": "url, method, body, expectStatus, expectContains, expectNotContains", "desc": "带断言的 HTTP 巡检：校验状态码与响应体内容", "mutating": false},
+			{"kind": "k8s_abnormal_scan", "params": "(无)", "desc": "调用 cloudops-k8s-manager 扫描异常 Pod/节点", "mutating": false},
+			{"kind": "http_health_probe_all", "params": "(无)", "desc": "并发探测 auth / k8s-manager / notify 的 /healthz", "mutating": false},
+			{"kind": "k8s_wait_healthy", "params": "namespace, name, timeoutSeconds, intervalSeconds", "desc": "等待 Deployment 全部副本就绪（发布后验证）", "mutating": false},
+			{"kind": "notify", "params": "channel, title, text, level, dedupKey", "desc": "通过 cloudops-notify 发消息", "mutating": false},
+			{"kind": "noop", "params": "(无)", "desc": "空任务，用于验证队列与调度", "mutating": false},
+			{"kind": "k8s_workload_scale", "params": "namespace, kind, name, replicas", "desc": "调整副本数（变更类，需已审批）", "mutating": true},
+			{"kind": "k8s_workload_restart", "params": "namespace, kind, name", "desc": "滚动重启工作负载（变更类，需已审批）", "mutating": true},
+			{"kind": "k8s_cleanup_completed", "params": "namespace, olderThanMinutes", "desc": "删除 Succeeded 状态的残留 Pod（变更类）", "mutating": true},
 		},
-		"dependency": envelope{"k8s_manager_url": w.k8sMgrURL, "notify_url": w.notifyURL},
+		"policy":     "mutating=true 的任务必须由已审批的调用链触发；Worker 本身不做二次确认",
+		"dependency": envelope{"k8s_manager_url": w.k8sMgrURL, "notify_url": w.notifyURL, "auth_url": w.authURL},
 	})
 }
 
@@ -861,7 +1226,11 @@ func (w *worker) updateTask(t *Task) {
 // ------------------------------------------------------------------ helpers
 
 func knownKinds() []string {
-	return []string{"http_call", "k8s_abnormal_scan", "notify", "noop"}
+	return []string{
+		"http_call", "k8s_abnormal_scan", "notify", "noop",
+		"assert_http", "k8s_workload_scale", "k8s_workload_restart",
+		"k8s_cleanup_completed", "k8s_wait_healthy", "http_health_probe_all",
+	}
 }
 
 func defaultIfEmpty(v, d string) string {
@@ -869,6 +1238,11 @@ func defaultIfEmpty(v, d string) string {
 		return d
 	}
 	return v
+}
+
+// urlQuery 最小化 URL 编码，避免为非 ASCII/特殊字符命名空间引入额外依赖。
+func urlQuery(s string) string {
+	return url.QueryEscape(s)
 }
 
 func truncate(s string, n int) string {

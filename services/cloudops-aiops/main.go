@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"sort"
@@ -424,55 +425,279 @@ type kbDoc struct {
 
 func kbCorpus() []kbDoc {
 	return []kbDoc{
-		{ID: "day62", Title: "Incident SOP", Body: "告警后先看 Alertmanager 详情，再查 Prometheus 指标、VictoriaLogs 日志、K8s Event，对照 Runbook，禁止未审批变更。"},
-		{ID: "day69", Title: "AI Operator 边界", Body: "AI 默认只读；低风险动作需审计；高风险重启扩容回滚必须人工审批；Operator 执行面受 CRD 策略约束。"},
-		{ID: "day90", Title: "发布复盘模板", Body: "发布风险表包含影响面、回滚点、灰度指标；复盘包含时间线、根因、改进项。"},
-		{ID: "day113", Title: "etcd 备份", Body: "etcd 定期 snapshot；恢复属于控制面高风险操作，延期到环境完成后再演练。"},
-		{ID: "day54", Title: "网络故障实验", Body: "DNS 拒绝、Service Endpoint 破坏、NetPol deny 用于验证 Hubble 与告警联动，优先于 Chaos Mesh。"},
-		{ID: "day61", Title: "故障演练", Body: "OOM、接口 500、依赖不可达演练脚本已存在，可作为诊断准确性评估夹具。"},
-		{ID: "adr004", Title: "Istio 引入", Body: "先南北向 Gateway；东西向 sidecar 与 STRICT mTLS 延期。"},
-		{ID: "adr006", Title: "Jenkins Harbor Argo", Body: "Jenkins 构建制品，Harbor 存镜像，Argo CD 声明式发布，职责分离。"},
-		{ID: "finops", Title: "资源浪费", Body: "requests 远高于 usage 视为浪费；HPA 默认关闭；VPA/KEDA 选型见 ADR-008。"},
-		{ID: "rag", Title: "RAG 选型", Body: "先用本地关键词/FTS 检索运维文档，再考虑 Chroma 与外部 LLM。"},
+		{
+			ID:    "day62",
+			Title: "Incident SOP 告警排查流程",
+			Body:  "收到告警后的标准排查顺序：先打开 Alertmanager 看清告警详情与影响面，再查 Prometheus 指标确认趋势与基线，接着用 VictoriaLogs 查应用的错误日志，然后看 K8s Event 判断是否有调度/探针/OOM 事件，最后对照 Runbook 执行处置。整个过程禁止未审批的变更操作。排查时优先确认「是不是最近发布引起的」，用 Argo CD 对比 Git 与集群实际状态的差异。",
+		},
+		{
+			ID:    "day69",
+			Title: "AI Operator 边界与审批策略",
+			Body:  "AI 默认只读，不允许直接改集群。低风险动作（采集诊断、查询日志、读取指标）可以直接自动执行，但要留审计记录。高风险动作包括重启 Pod、扩容副本数、回滚镜像、删除资源、修改配置，必须先由人工审批。Operator 的执行面受 CRD 策略约束，任何 mutating 操作都要走审批链路。",
+		},
+		{
+			ID:    "day90",
+			Title: "发布风险与复盘模板",
+			Body:  "发布前要产出风险表：影响面、回滚点、灰度指标、观察窗口。发布后如出问题，复盘文档应包含时间线（T0 发现、T1 定位、T2 恢复）、根因分析（技术根因 + 流程根因）、改进项（可执行、有负责人、有截止时间）。复盘不要只写「加强监控」这种空话。",
+		},
+		{
+			ID:    "day113",
+			Title: "etcd 备份与恢复 SOP",
+			Body:  "etcd 需要定期做 snapshot 备份，备份文件要校验完整性并异地保存。恢复 etcd 属于控制面最高风险操作，会导致 apiserver 短暂不可用，必须在维护窗口内、由两人复核后执行。演练恢复流程时先在非生产环境验证，禁止直接在生产集群上试。",
+		},
+		{
+			ID:    "day54",
+			Title: "网络故障实验与排查",
+			Body:  "网络类故障排查顺序：先确认 DNS 解析是否正常，再看 Service 的 Endpoints 是否为空，然后检查 NetworkPolicy 是否误拦截，最后用 Hubble 看流量走向。DNS 拒绝、Service Endpoint 破坏、NetPol deny 这三类实验可用于验证监控告警是否灵敏。",
+		},
+		{
+			ID:    "day61",
+			Title: "故障演练与 OOM 处置",
+			Body:  "已具备 OOM、接口 500、依赖不可达三类演练脚本。遇到 OOMKilled 告警时的排查路径：确认容器 memory limit 与 request 设置是否合理，观察 RSS 增长趋势判断是否内存泄漏，检查是否有突发流量，查看是否有大对象缓存未释放。处置手段包括临时提高 limit（需审批）、重启 Pod（需审批）、修复泄漏代码后重新发布。",
+		},
+		{
+			ID:    "adr004",
+			Title: "Istio 引入范围 ADR",
+			Body:  "第一阶段只引入南北向流量网关，东西向 sidecar 注入与 STRICT mTLS 延期。理由是东西向 sidecar 会显著增加资源开销与运维复杂度，在团队还没跑熟南北向之前不引入。",
+		},
+		{
+			ID:    "adr006",
+			Title: "Jenkins Harbor Argo 职责分离",
+			Body:  "CI/CD 链路职责分离：Jenkins 负责构建与单元测试产出制品，Harbor 负责镜像存储与漏洞扫描，Argo CD 负责声明式发布到集群。三者不互相越界，Jenkins 不直接 kubectl apply，Argo 不自己构建镜像。",
+		},
+		{
+			ID:    "finops",
+			Title: "资源浪费与容量治理",
+			Body:  "requests 远高于实际 usage 视为资源浪费，会压低集群可调度容量。治理手段：用 VPA 的推荐值校准 requests，对无状态服务开启 HPA 按 CPU/内存弹性伸缩，清理长期 Pending 或闲置的工作负载。注意 HPA 默认关闭，需要按业务逐个开启，避免指标抖动导致频繁扩缩。",
+		},
+		{
+			ID:    "rag",
+			Title: "RAG 检索选型",
+			Body:  "先用本地关键词与全文检索覆盖运维文档，验证召回效果后再考虑引入向量库（Chroma）与外部大模型。理由是本地检索无外部依赖、响应快、可离线，且运维问答多数是精确术语匹配，向量检索的收益在语料规模上来之后才明显。",
+		},
+		{
+			ID:    "crashloop",
+			Title: "CrashLoopBackOff 排查清单",
+			Body:  "Pod 反复崩溃重启时的排查顺序：先用 kubectl logs --previous 看上一次崩溃的日志，再 describe pod 看 Events 里的退出码与原因，然后检查启动依赖（数据库/配置中心/密钥）是否可达，最后核对探针配置是否过严（initialDelaySeconds 太短会导致启动慢的应用被误杀）。常见根因是配置文件缺失、环境变量拼错、依赖服务未就绪。",
+		},
+		{
+			ID:    "pending",
+			Title: "Pod Pending 调度失败排查",
+			Body:  "Pod 一直 Pending 时先 describe 看 Events 里的调度失败原因。常见原因：节点资源不足（requests 超过可分配量）、节点亲和性与污点不匹配、PVC 未绑定、镜像拉取密钥缺失。用 kubectl describe node 看 Allocated resources 判断剩余容量，用 kubectl get pvc 确认存储是否已 Bound。",
+		},
+		{
+			ID:    "imagepull",
+			Title: "镜像拉取失败 ImagePullBackOff",
+			Body:  "镜像拉不下来时检查三件事：镜像地址与 tag 是否拼写正确且存在、imagePullSecret 是否配置在正确的命名空间与 ServiceAccount 上、Harbor 是否可从节点网络访问。私有仓库还要确认 robot 账号权限是否覆盖该 project。注意禁止使用 latest tag，CI 必须打不可变 tag。",
+		},
+		{
+			ID:    "longhorn",
+			Title: "Longhorn 存储故障处理",
+			Body:  "Longhorn 卷异常时先看 Volume 的 Robustness 状态（healthy/degraded/faulted），再看 Replica 分布在哪些节点。RWX 卷依赖 share-manager Pod，如果多个节点要同时读写必须先确认 share-manager 处于 Running。节点下线会导致副本重建，重建期间 IO 性能下降属于正常现象。",
+		},
+		{
+			ID:    "gateway502",
+			Title: "网关 502 与上游不可达",
+			Body:  "访问入口返回 502 说明网关到上游的连接失败。排查顺序：确认上游 Service 的 Endpoints 是否有就绪的 Pod、检查上游 Pod 的 readinessProbe 是否通过（Pod Ready=false 会被摘出 Endpoints）、确认网关配置的上游地址与端口是否正确、查看上游服务自身日志是否有 panic 或启动失败。",
+		},
+		{
+			ID:    "jenkins",
+			Title: "Jenkins 构建卡住不调度",
+			Body:  "构建一直显示 Waiting for next available executor 时，常见原因是动态 agent Pod 创建失败。检查方向：Jenkins 到 apiserver 的网络是否被代理拦截、准入控制器（Kyverno）是否因缺少 resources/探针而拒绝 Pod、命名空间配额是否已满、agent 镜像是否能从 Harbor 拉取。特别注意 jnlp 容器是主动外连 controller，不能用 tcpSocket 探针检测。",
+		},
+		{
+			ID:    "kyverno",
+			Title: "Kyverno 准入策略拦截",
+			Body:  "Pod 创建被拒绝且报 validate.kyverno.svc-fail 时，说明命中了 Enforce 模式的 ClusterPolicy。常见策略：require-resources 要求所有容器声明 requests/limits，require-probes 要求声明探针，restrict-image-registries 要求镜像来自指定仓库，disallow-latest-tag 禁止 latest 标签。修复方式是补齐资源字段与探针，而不是把策略改成 Audit。",
+		},
+		{
+			ID:    "argo",
+			Title: "Argo CD 应用不同步与回滚",
+			Body:  "应用显示 OutOfSync 时先看 Diff 详情确认差异字段，再判断是 Git 侧配置错误还是集群侧被手工改动。Health 为 Degraded 说明工作负载本身不健康，要看 Pod 状态。回滚用 Argo CD 的历史版本回退，或在 Git 里 revert 对应 commit 后让 Argo 自动同步，不要直接 kubectl 改集群。",
+		},
+		{
+			ID:    "cert",
+			Title: "证书过期与续期",
+			Body:  "证书类告警要第一时间确认剩余有效期，用 openssl x509 -enddate 查看。自动续期依赖 cert-manager 的 Certificate 资源与 Ingress 注解，如果续期失败先看 Certificate 的 Events 与 Order/Challenge 状态。续期后需要 reload Nginx 或重启对应 Pod 才能生效。",
+		},
+		{
+			ID:    "backup",
+			Title: "备份与恢复验证",
+			Body:  "备份只有经过恢复验证才算有效。备份类型包括 Longhorn 卷快照、Velero 命名空间级备份、etcd snapshot。每月至少做一次恢复演练，验证 RTO/RPO 是否达标。演练要在隔离命名空间或独立集群进行，避免污染生产数据。",
+		},
+		{
+			ID:    "scale",
+			Title: "扩容缩容与 HPA 配置",
+			Body:  "手工扩容用 kubectl scale 或调用平台的工作负载扩缩容接口，副本数调整后要观察新 Pod 是否正常就绪。HPA 自动扩缩需要设置合理的 minReplicas 与目标利用率，避免在低负载时缩到 0 导致冷启动。缩容期间要注意优雅退出时间要覆盖在途请求的处理时长。",
+		},
+		{
+			ID:    "restart",
+			Title: "滚动重启与可用性保障",
+			Body:  "重启工作负载用 rollout restart 触发滚动更新，而不是逐个删 Pod。前提是要配置 PodDisruptionBudget 保证最小可用副本数，否则滚动期间可能出现全量不可用。重启后用 rollout status 确认是否完成，并观察重启期间错误率与延迟是否抖动。",
+		},
 	}
 }
 
+// tokenize 把查询切成检索用 token。
+//
+// 关键：中文没有空格分词，若整句当成一个 token（旧实现），
+// 「告警之后怎么排查」会变成单个 token，只有文档里出现这一整串才算命中，
+// 实际上几乎永远命中不到。这里对 CJK 采用 bigram（二元组）切分：
+// 「告警之后怎么排查」-> 告警/警之/之后/后怎/怎么/么排/排查，
+// 只要知识库覆盖其中任意几个二元组就能被打分，召回率显著提升。
+//
+// 中英混排（如「排查oom」）按字符类别切段后再分别处理，
+// 否则整串既不是纯 CJK 也不是纯 ASCII，两边规则都用不上。
 func tokenize(s string) []string {
-	s = strings.ToLower(s)
-	fields := strings.FieldsFunc(s, func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-	})
-	out := make([]string, 0, len(fields))
-	for _, f := range fields {
-		if len(f) > 1 {
-			out = append(out, f)
+	s = strings.ToLower(strings.TrimSpace(s))
+	out := make([]string, 0, 32)
+	seen := make(map[string]bool, 32)
+	add := func(tok string) {
+		if tok == "" || seen[tok] {
+			return
+		}
+		seen[tok] = true
+		out = append(out, tok)
+	}
+
+	for _, seg := range splitByScript(s) {
+		if !isCJKString(seg) {
+			if len(seg) > 1 {
+				add(seg)
+			}
+			continue
+		}
+		runes := []rune(seg)
+		if len(runes) == 1 {
+			add(string(runes))
+			continue
+		}
+		for i := 0; i+1 < len(runes); i++ {
+			add(string(runes[i : i+2]))
 		}
 	}
 	return out
 }
 
+// splitByScript 把字符串按「CJK 段」与「其余字符段」切开，
+// 非字母数字字符（空白/标点）视为分隔符直接丢弃。
+func splitByScript(s string) []string {
+	out := make([]string, 0, 8)
+	var buf []rune
+	var bufCJK bool
+
+	flush := func() {
+		if len(buf) > 0 {
+			out = append(out, string(buf))
+			buf = buf[:0]
+		}
+	}
+	for _, r := range s {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush()
+			continue
+		}
+		isCJK := isCJKRune(r)
+		if len(buf) > 0 && isCJK != bufCJK {
+			flush()
+		}
+		buf = append(buf, r)
+		bufCJK = isCJK
+	}
+	flush()
+	return out
+}
+
+func isCJKRune(r rune) bool {
+	return unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) ||
+		unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r)
+}
+
+// isCJKString 判断该串是否含 CJK 字符（分段后每段要么纯 CJK 要么纯 ASCII）。
+func isCJKString(s string) bool {
+	for _, r := range s {
+		if isCJKRune(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// searchKB 对本地知识库做关键词检索。
+//
+// 打分策略（无外部模型，纯本地）：
+//   - 标题命中的权重是正文的 3 倍：标题是人工提炼的语义标签，信息密度更高。
+//   - 每个 token 对一个文档最多计一次，避免长文因反复出现同一词而虚高。
+//   - IDF 近似：命中 doc 数量越多的 token 权重越低，
+//     这样「的/是/告」这类高频字不会压过「OOM/etcd」这类判别性强的词。
 func searchKB(q string, limit int) []kbDoc {
 	tokens := tokenize(q)
+	if len(tokens) == 0 {
+		return nil
+	}
+	corpus := kbCorpus()
+
+	// 统计每个 token 的文档频率
+	df := make(map[string]int, len(tokens))
+	for _, t := range tokens {
+		for _, doc := range corpus {
+			text := strings.ToLower(doc.Title + " " + doc.Body)
+			if strings.Contains(text, t) {
+				df[t]++
+			}
+		}
+	}
+	n := float64(len(corpus))
+
+	// 相关性门槛：既要能召回正常中文长句，又要压掉偶然命中的噪声。
+	//
+	// 判断放在每个文档内部（依赖该文档实际命中的 token 数 hits）：
+	//   - 强命中：hits >= 2，多个二元组同时出现，基本可确认主题相关
+	//   - 高覆盖：仅命中 1 个 token 时，要求它覆盖查询 token 的 >= 40%
+	//     （极短查询如「备份」1/1=100% 通过；「不存在词」1/4=25% 被拒）
+
 	type scored struct {
 		doc   kbDoc
 		score float64
+		hits  int // 命中的判别性 token 数
 	}
-	all := make([]scored, 0)
-	for _, doc := range kbCorpus() {
-		text := strings.ToLower(doc.Title + " " + doc.Body)
+	all := make([]scored, 0, len(corpus))
+	for _, doc := range corpus {
+		title := strings.ToLower(doc.Title)
+		body := strings.ToLower(doc.Body)
 		score := 0.0
+		hits := 0
 		for _, t := range tokens {
-			if strings.Contains(text, t) {
-				score += 1
+			if df[t] == 0 || df[t] == len(corpus) {
+				// 出现在所有文档里的 token 没有区分力，直接跳过
+				continue
+			}
+			idf := math.Log(1 + n/float64(df[t]))
+			if strings.Contains(title, t) {
+				score += 3.0 * idf
+				hits++
+			} else if strings.Contains(body, t) {
+				score += 1.0 * idf
+				hits++
 			}
 		}
-		if score > 0 {
-			d := doc
-			d.Score = score
-			all = append(all, scored{doc: d, score: score})
+		if score <= 0 {
+			continue
 		}
+		coverage := float64(hits) / float64(len(tokens))
+		if hits < 2 && coverage < 0.4 {
+			continue // 弱匹配：单个偶然命中的二元组不算相关
+		}
+		d := doc
+		d.Score = math.Round(score*100) / 100
+		all = append(all, scored{doc: d, score: score, hits: hits})
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].score > all[j].score })
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].score != all[j].score {
+			return all[i].score > all[j].score
+		}
+		return all[i].doc.ID < all[j].doc.ID // 稳定排序，便于测试
+	})
 	if limit <= 0 {
 		limit = 3
 	}
@@ -480,8 +705,9 @@ func searchKB(q string, limit int) []kbDoc {
 	for i := 0; i < len(all) && i < limit; i++ {
 		out = append(out, all[i].doc)
 	}
-	if len(out) == 0 && len(kbCorpus()) > 0 {
-		out = append(out, kbCorpus()[0])
+	if len(out) == 0 {
+		// 完全没命中时不硬塞一篇无关文档，交给上层提示补语料
+		return nil
 	}
 	return out
 }

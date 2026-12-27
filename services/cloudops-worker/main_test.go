@@ -116,8 +116,10 @@ func TestAddTask_KeepsRunning(t *testing.T) {
 
 func TestKnownKinds(t *testing.T) {
 	kinds := knownKinds()
-	if len(kinds) != 4 {
-		t.Fatalf("expected 4 kinds, got %d", len(kinds))
+	// 基础四类必须存在；后续迭代不断扩充，因此这里只校验下限与固定成员，
+	// 具体总数由 tasks_extra_test.go 的 TestKnownKinds_ContainsNewKinds 负责。
+	if len(kinds) < 4 {
+		t.Fatalf("expected at least 4 kinds, got %d", len(kinds))
 	}
 	set := map[string]bool{}
 	for _, k := range kinds {
