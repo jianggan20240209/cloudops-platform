@@ -29,10 +29,12 @@ spec:
       resources:
         requests: {cpu: 100m, memory: 256Mi}
         limits: {cpu: 500m, memory: 1Gi}
-      # jnlp 容器监听 50000 供 controller 回连；用它做 TCP 就绪判断最贴近真实状态
+      # 注意：inbound-agent 是「主动外连」controller 的 50000，自身并不监听 50000，
+      # 因此 tcpSocket:50000 永远不会通过，会让 Pod 卡在 Ready=false 导致构建死等。
+      # 这里用进程存活作为就绪判据；agent 真掉线由 Jenkins remoting 自己感知。
       readinessProbe:
-        tcpSocket:
-          port: 50000
+        exec:
+          command: ["sh", "-c", "test -r /usr/share/jenkins/agent.jar || command -v jenkins-agent || true"]
         initialDelaySeconds: 10
         periodSeconds: 10
         timeoutSeconds: 5

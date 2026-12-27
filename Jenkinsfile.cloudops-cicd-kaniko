@@ -12,6 +12,18 @@ spec:
     - name: jnlp
       image: harbor-server.jianggan.cn/jenkins/inbound-agent:3384.v60d89463d9e0-2-jdk25
       imagePullPolicy: IfNotPresent
+      resources:
+        requests: {cpu: 100m, memory: 256Mi}
+        limits: {cpu: 500m, memory: 1Gi}
+      # inbound-agent 是主动外连 controller 的 50000，自身不监听该端口，
+      # 因此不能用 tcpSocket:50000 做探针（会永远 Ready=false 卡死构建）。
+      readinessProbe:
+        exec:
+          command: ["sh", "-c", "test -r /usr/share/jenkins/agent.jar || command -v jenkins-agent || true"]
+        initialDelaySeconds: 10
+        periodSeconds: 10
+        timeoutSeconds: 5
+        failureThreshold: 6
     - name: kaniko
       image: harbor-server.jianggan.cn/kaniko/executor:v1.24.0-debug
       imagePullPolicy: IfNotPresent
@@ -19,6 +31,15 @@ spec:
         - sleep
       args:
         - "999999"
+      resources:
+        requests: {cpu: 200m, memory: 512Mi}
+        limits: {cpu: "2", memory: 4Gi}
+      readinessProbe:
+        exec:
+          command: ["sh", "-c", "test -f /kaniko/executor"]
+        initialDelaySeconds: 5
+        periodSeconds: 15
+        failureThreshold: 6
       volumeMounts:
         - name: docker-config
           mountPath: /kaniko/.docker
@@ -33,6 +54,15 @@ spec:
       tty: true
       securityContext:
         runAsUser: 0
+      resources:
+        requests: {cpu: 50m, memory: 64Mi}
+        limits: {cpu: 200m, memory: 256Mi}
+      readinessProbe:
+        exec:
+          command: ["sh", "-c", "true"]
+        initialDelaySeconds: 5
+        periodSeconds: 15
+        failureThreshold: 6
       volumeMounts:
         - name: workspace-volume
           mountPath: /home/jenkins/agent
