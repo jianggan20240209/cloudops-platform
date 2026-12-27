@@ -314,6 +314,20 @@
       color: #7dd3fc;
       font-size: 11px;
     }
+    /* 状态徽标：让 ok / warn / err / dim 在标签底色上也读得出来，
+       而不是只继承全局文字色（.tag 自带 color 会盖掉 .err 的红色） */
+    .tag.ok { background: rgba(34, 197, 94, 0.16); color: var(--ok); }
+    .tag.warn { background: rgba(234, 179, 8, 0.16); color: var(--warn); }
+    .tag.err { background: rgba(239, 68, 68, 0.16); color: var(--err); }
+    .tag.dim { background: #182430; color: #64748b; }
+    /* 可点击的标签（如任务 id）：用下划线 + 手型光标表明可点，
+       而不是只靠颜色区分 —— 色盲用户也能看出来。 */
+    .tag.link {
+      cursor: pointer;
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+    .tag.link:hover { background: #24384d; }
     a.tag-link {
       color: #7dd3fc;
       text-decoration: underline;
@@ -566,6 +580,11 @@
               Service 存在不等于能访问。<code class="inline">ready=0</code> 且有 selector 的 Service
               现在访问一定 503 —— 这是「Pod 都 Running 但页面打不开」最常见的原因。
               按 empty → degraded → ok 排序，只看有问题的就勾「只看异常」。
+              <br />
+              状态 <code class="inline">reserved</code> 是<b>结构上就该空着</b>的豁免项，不是故障：
+              控制面（controller-manager / scheduler / etcd / proxy）在本集群是 systemd 进程而非 Pod，
+              chart 建的 Service selector 永远匹配不到；Longhorn 的 <code class="inline">pvc-*</code>
+              是 RWX share-manager 代理，只有卷被 RWX 挂载时才有端点。
             </p>
             <div class="grid">
               <label>Namespace（空=全部）
@@ -729,9 +748,15 @@
               <button id="btnMe" class="secondary" type="button">当前身份</button>
               <button id="btnUsers" class="secondary" type="button">用户列表</button>
               <button id="btnRoles" class="secondary" type="button">角色矩阵</button>
-              <button id="btnLogout" class="secondary" type="button">清除 token</button>
+              <button id="btnPermissions" class="secondary" type="button">权限反查</button>
+              <button id="btnTokens" class="secondary" type="button">Token 信息</button>
+              <button id="btnLogout" class="secondary" type="button">登出（吊销 token）</button>
               <span id="authStatus" class="meta">就绪</span>
             </div>
+            <p class="hint" style="margin-top:10px;">
+              「登出」会先请求服务端把当前 token 记入吊销表，再清本地副本 —— 只清 localStorage
+              的话，token 在到期前仍然可用。吊销表在auth 服务内存里，服务重启后清空（TTL 兜底）。
+            </p>
             <pre id="authOut" class="logs" style="margin-top:12px;max-height:50vh;white-space:pre-wrap;padding:12px;"></pre>
           </div>
         </section>
@@ -1800,21 +1825,24 @@ cloudops-cicd main</textarea>
         if (ns) url += "&namespace=" + encodeURIComponent(ns);
         const d = await jget(url);
         const items = d.items || [];
+        const reserved = d.reserved ?? 0;
         $("epKpi").innerHTML = [
           kpi("Service 总数", d.total ?? items.length),
           kpi("空端点", d.empty ?? 0, (d.empty ?? 0) === 0 ? "ok" : "err"),
           kpi("部分未就绪", d.degraded ?? 0, (d.degraded ?? 0) === 0 ? "ok" : "warn"),
-          kpi("正常", Math.max(0, (d.total ?? items.length) - (d.empty ?? 0) - (d.degraded ?? 0)), "ok")
+          kpi("豁免", reserved, ""),
+          kpi("正常", Math.max(0, (d.total ?? items.length) - (d.empty ?? 0) - (d.degraded ?? 0) - reserved), "ok")
         ].join("");
         $("epList").innerHTML = items.map((s) => {
           const cls = s.status === "empty" ? "err" : s.status === "degraded" ? "warn" : s.status === "ok" ? "ok" : "";
+          const tagCls = s.status === "reserved" ? "dim" : cls;
           return '<div class="log-row"><div class="log-time">' + escapeHtml(s.ready + "/" + (s.ready + s.notReady)) +
             '</div><div class="log-body">' +
             '<span class="tag">' + escapeHtml((s.namespace || "") + "/" + (s.name || "")) + "</span>" +
             '<span class="tag">' + escapeHtml(s.type || "-") + "</span>" +
-            '<span class="tag ' + cls + '">' + escapeHtml(s.status) + "</span>" +
+            '<span class="tag ' + tagCls + '">' + escapeHtml(s.status) + "</span>" +
             (s.spreadNodes ? '<span class="tag">节点×' + escapeHtml(String(s.spreadNodes)) + "</span>" : "") +
-            (s.statusReason ? '<span class="tag ' + cls + '">' + escapeHtml(s.statusReason) + "</span>" : "") +
+            (s.statusReason ? '<span class="tag ' + tagCls + '">' + escapeHtml(s.statusReason) + "</span>" : "") +
             "</div></div>";
         }).join("") || '<div class="empty ok">没有空端点</div>';
         st.innerHTML = "<strong>OK</strong> " + escapeHtml(d.generated || "");
@@ -2045,6 +2073,60 @@ cloudops-cicd main</textarea>
       }
     }
 
+    // 任务类型从后端拉，避免前端硬编码列表和后端 kinds 漂移。
+    // 后端新增任务类型时前端自动出现，不用再改 HTML。
+    // 后端返回的是对象数组 [{kind,params,desc}]，把 params 放进 title 提示里，
+    // 用户不用翻文档就知道该填什么。
+    async function loadTaskKinds() {
+      try {
+        const data = await jget(WORKER + "/kinds");
+        const items = data.kinds || data.items || [];
+        const sel = $("taskKind");
+        const cur = sel.value;
+        const opts = items.map((k) => {
+          if (typeof k === "string") return { kind: k, params: "", desc: "" };
+          return { kind: k.kind || k.name, params: k.params || "", desc: k.desc || "" };
+        }).filter((k) => k.kind);
+        if (!opts.length) return;
+        sel.innerHTML = opts.map((k) =>
+          '<option value="' + escapeHtml(k.kind) + '" title="' +
+          escapeHtml((k.desc ? k.desc + " · " : "") + "参数: " + (k.params || "无")) + '">' +
+          escapeHtml(k.kind) + "</option>"
+        ).join("");
+        if (opts.some((k) => k.kind === cur)) sel.value = cur;
+      } catch (err) {
+        // 拉不到就保留 HTML 里的静态兜底选项，不打断用户
+      }
+    }
+
+    // 提交前先让后端校验 cron，避免把非法表达式存进调度表。
+    // 注意字段名是 spec（后端契约），不是 cron。
+    async function validateCron(expr) {
+      const res = await fetch(WORKER + "/cron/validate", {
+        method: "POST",
+        headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+        body: JSON.stringify({ spec: expr })
+      });
+      const data = await res.json().catch(() => ({}));
+      return { ok: res.ok && data.valid !== false, data };
+    }
+
+    // 查看单个任务详情（含 payload / 结果 / 错误）。
+    async function loadTaskDetail(id) {
+      const st = $("taskStatus");
+      try {
+        const data = await jget(WORKER + "/tasks/" + encodeURIComponent(id));
+        $("taskList").innerHTML =
+          '<div class="empty">任务 ' + escapeHtml(id) + " 详情</div>" +
+          "<pre style=\"white-space:pre-wrap;padding:12px;\">" +
+          escapeHtml(JSON.stringify(data, null, 2)) + "</pre>";
+        st.innerHTML = "<strong>详情</strong>";
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
     async function submitTask() {
       const st = $("taskStatus");
       st.textContent = "提交中…";
@@ -2058,7 +2140,14 @@ cloudops-cicd main</textarea>
         const body = { kind: $("taskKind").value, payload };
         const cron = $("taskCron").value.trim();
         const url = cron ? WORKER + "/schedules" : WORKER + "/tasks";
-        if (cron) body.cron = cron;
+        if (cron) {
+          // 先校验再提交：非法 cron 存进调度表后会周期性失败，污染统计
+          const v = await validateCron(cron);
+          if (!v.ok) {
+            throw new Error("cron 非法：" + (v.data.error || v.data.message || JSON.stringify(v.data)));
+          }
+          body.cron = cron;
+        }
         const res = await fetch(url, {
           method: "POST",
           headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
@@ -2080,10 +2169,12 @@ cloudops-cicd main</textarea>
         const data = await jget(WORKER + "/tasks");
         const items = data.items || [];
         $("taskList").innerHTML = items.map((t) => {
+          const id = t.id || "";
           return '<div class="log-row"><div class="log-time">' + escapeHtml(t.status || "-") +
             '</div><div class="log-body">' +
             '<span class="tag">' + escapeHtml(t.kind || "-") + "</span>" +
-            '<span class="tag">' + escapeHtml((t.id || "").slice(0, 8)) + "</span>" +
+            '<span class="tag link" data-task="' + escapeHtml(id) + '" title="查看详情">' +
+            escapeHtml(id.slice(0, 8)) + "</span>" +
             (t.cron ? '<span class="tag">cron=' + escapeHtml(t.cron) + "</span>" : "") +
             (t.error ? '<span class="tag err">' + escapeHtml(t.error) + "</span>" : "") +
             "</div></div>";
@@ -2207,6 +2298,65 @@ cloudops-cicd main</textarea>
       }
     }
 
+    // 反查矩阵：按 action 看「哪些角色能做」，用于排查「为什么我点不了删除」。
+    async function doPermissions() {
+      const st = $("authStatus");
+      try {
+        const data = await jget(AUTHZ + "/permissions");
+        $("authOut").textContent = JSON.stringify(data, null, 2);
+        st.innerHTML = "<strong>OK</strong> · " + (data.total_actions || 0) + " 个 action";
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
+    // 查看当前 token 元信息（指纹前缀 / 到期 / 吊销表规模），不显示 token 原文。
+    async function doTokens() {
+      const st = $("authStatus");
+      try {
+        const data = await jget(AUTH + "/tokens");
+        $("authOut").textContent = JSON.stringify(data, null, 2);
+        st.innerHTML = "<strong>OK</strong>";
+      } catch (err) {
+        st.textContent = err.message || String(err);
+        st.classList.add("err");
+      }
+    }
+
+    // 真正的登出：先请求服务端吊销该 token，再清本地副本。
+    //
+    // 只清 localStorage 是不够的 —— token 还在有效期内，别人拿到旧副本
+    // 依然能用到过期。所以这里必须先调 /auth/logout 让服务端记账，
+    // 本地清除只是收尾。服务端失败时仍清本地（避免用户卡在登录态），
+    // 但要在界面上明确提示「服务端未确认吊销」。
+    async function doLogout() {
+      const st = $("authStatus");
+      const token = localStorage.getItem(TOKEN_KEY);
+      if (!token) {
+        st.textContent = "本地没有 token，无需登出";
+        return;
+      }
+      st.textContent = "登出中…";
+      st.classList.remove("err");
+      let serverNote = "";
+      try {
+        const res = await fetch(AUTH + "/logout", {
+          method: "POST",
+          headers: authHeaders()
+        });
+        const data = await res.json().catch(() => ({}));
+        serverNote = res.ok
+          ? (data.revoked ? "服务端已吊销该 token" : "服务端：token 已失效")
+          : "服务端返回 HTTP " + res.status;
+      } catch (err) {
+        serverNote = "服务端未确认（" + (err.message || err) + "）";
+      }
+      localStorage.removeItem(TOKEN_KEY);
+      $("authOut").textContent = "已登出\n· " + serverNote + "\n· 本地 token 已清除";
+      st.innerHTML = "<strong>已登出</strong>";
+    }
+
     $("btnCluster").addEventListener("click", loadCluster);
     $("btnAbnormal").addEventListener("click", loadAbnormal);
     $("abnFlapping").addEventListener("change", loadAbnormal);
@@ -2226,16 +2376,22 @@ cloudops-cicd main</textarea>
     $("btnTaskSubmit").addEventListener("click", submitTask);
     $("btnTaskList").addEventListener("click", loadTasks);
     $("btnTaskStats").addEventListener("click", loadTaskStats);
+    // 预取一次任务类型：select 默认已有静态兜底项，
+    // 拿到后端 kinds 后覆盖，用户打开页面时看到的就是完整列表。
+    loadTaskKinds();
+    $("taskList").addEventListener("click", (e) => {
+      const el = e.target.closest("[data-task]");
+      if (el) loadTaskDetail(el.getAttribute("data-task"));
+    });
     $("btnNotifyChannels").addEventListener("click", loadNotifyChannels);
     $("btnNotifyHistory").addEventListener("click", loadNotifyHistory);
     $("btnLogin").addEventListener("click", doLogin);
     $("btnMe").addEventListener("click", doMe);
     $("btnUsers").addEventListener("click", doUsers);
     $("btnRoles").addEventListener("click", doRoles);
-    $("btnLogout").addEventListener("click", () => {
-      localStorage.removeItem(TOKEN_KEY);
-      $("authOut").textContent = "已清除本地 token";
-    });
+    $("btnPermissions").addEventListener("click", doPermissions);
+    $("btnTokens").addEventListener("click", doTokens);
+    $("btnLogout").addEventListener("click", doLogout);
 
     const sp = new URLSearchParams(location.search);
     ["namespace", "pod", "container", "q", "trace_id", "limit"].forEach((k) => {

@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -85,6 +86,23 @@ type server struct {
 	secret []byte
 	ttl    time.Duration
 	issuer string
+
+	// revoked 是无状态 token 的吊销表：token 指纹 → 到期时刻。
+	//
+	// 为什么需要它：HMAC token 是自包含的，服务端不存会话，
+	// 因此「登出」在纯无状态模型下无法生效 —— 只要 token 没过期就一直有效。
+	// 不做吊销而让 /logout 返回 200，等于骗调用方（前端会以为已登出，
+	// 实际 token 还能用 8 小时）。所以这里维护一个最小吊销表。
+	//
+	// 只存指纹不存原文：拿到内存快照也无法还原 token。
+	// 记录到期时刻是为了能安全清理 —— 过期条目留着没有意义，
+	// 因为 verify() 本身就会拒绝过期 token。
+	//
+	// 已知边界：进程重启后吊销表清空（内存态）。这是有意的取舍 ——
+	// 落盘需要持久化依赖，而本服务刻意零第三方依赖。
+	// 补偿手段是 token TTL 有限（默认 8h）。如需重启后仍生效，
+	// 应换 AUTH_SECRET（会让所有 token 失效）。
+	revoked map[string]time.Time
 }
 
 func main() {
@@ -111,10 +129,11 @@ func main() {
 	}
 
 	s := &server{
-		users:  map[string]*user{},
-		secret: []byte(secret),
-		ttl:    ttl,
-		issuer: env("AUTH_ISSUER", "cloudops"),
+		users:   map[string]*user{},
+		secret:  []byte(secret),
+		ttl:     ttl,
+		issuer:  env("AUTH_ISSUER", "cloudops"),
+		revoked: map[string]time.Time{},
 	}
 	s.loadUsers()
 
@@ -129,13 +148,28 @@ func main() {
 	mux.HandleFunc("/api/v1/auth/verify", s.verifyHandler)
 	mux.HandleFunc("/api/v1/auth/me", s.meHandler)
 	mux.HandleFunc("/api/v1/auth/users", s.usersHandler)
+	mux.HandleFunc("/api/v1/auth/logout", s.logoutHandler)
+	mux.HandleFunc("/api/v1/auth/tokens", s.tokensHandler)
 	mux.HandleFunc("/api/v1/authz/check", s.authzCheckHandler)
 	mux.HandleFunc("/api/v1/authz/roles", s.rolesHandler)
+	mux.HandleFunc("/api/v1/authz/permissions", s.permissionsHandler)
 	mux.HandleFunc("/", notFoundHandler)
 
 	logJSON("info", "service_starting", map[string]any{
 		"addr": addr, "version": version, "users": len(s.users), "token_ttl": ttl.String(),
 	})
+
+	// 吊销表 GC：每 10 分钟清理一次已过期条目。
+	// 没有它，每次 logout 都会留一条永不释放的记录，
+	// 长时间运行的服务会缓慢泄漏内存。
+	go func() {
+		t := time.NewTicker(10 * time.Minute)
+		defer t.Stop()
+		for range t.C {
+			s.gcRevoked()
+		}
+	}()
+
 	if err := http.ListenAndServe(addr, requestLogger(mux)); err != nil {
 		logJSON("error", "service_stopped", map[string]any{"error": err.Error()})
 		os.Exit(1)
@@ -334,6 +368,152 @@ func (s *server) usersHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, envelope{"total": len(views), "users": views})
 }
 
+// ---------------------------------------------------------------- 吊销与登出
+
+// tokenFingerprint 取 token 的 sha256 前 16 字节十六进制。
+//
+// 为什么不直接存 token：内存快照 / 日志泄漏时，指纹无法反推出可用 token。
+// 为什么不存完整 sha256：16 字节（128 bit）对本场景的碰撞风险已经足够，
+// 且吊销表条目更小。token 本身是 HMAC 签名过的，攻击者无法构造
+// 「相同指纹但不同内容」的 token。
+func tokenFingerprint(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:16])
+}
+
+// isRevoked 判断 token 是否在吊销表中尚未过期。
+func (s *server) isRevoked(token string) bool {
+	fp := tokenFingerprint(token)
+	s.mu.RLock()
+	exp, ok := s.revoked[fp]
+	s.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	// 条目已过期：token 本就会因 exp 被拒，这里顺手清掉避免表无限增长
+	if time.Now().After(exp) {
+		s.mu.Lock()
+		delete(s.revoked, fp)
+		s.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+// revoke 把 token 加入吊销表，保留到它原本的到期时刻。
+func (s *server) revoke(token string, exp time.Time) {
+	fp := tokenFingerprint(token)
+	s.mu.Lock()
+	// 正常启动路径已在 main 里初始化，这里兜底是为了
+	// 让直接构造 server 的调用方（测试、将来可能的嵌入用法）不会 panic。
+	if s.revoked == nil {
+		s.revoked = map[string]time.Time{}
+	}
+	s.revoked[fp] = exp
+	s.mu.Unlock()
+}
+
+// gcRevoked 清理已过期条目。吊销表只在内存，长时间运行必须主动回收，
+// 否则每次登出都会留一条永不释放的记录。
+func (s *server) gcRevoked() {
+	now := time.Now()
+	s.mu.Lock()
+	for fp, exp := range s.revoked {
+		if now.After(exp) {
+			delete(s.revoked, fp)
+		}
+	}
+	s.mu.Unlock()
+}
+
+// logoutHandler 实现真正的登出：把当前 token 加入吊销表。
+//
+// 语义说明：无状态 token 的登出只能做到「服务端不再接受这个 token」，
+// 无法回收已经泄漏到别处的副本。调用方仍应主动丢弃本地 token。
+func (s *server) logoutHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, "POST")
+		return
+	}
+	token := bearerToken(r)
+	if token == "" {
+		writeJSON(w, http.StatusUnauthorized, envelope{"error": "missing token"})
+		return
+	}
+	claims, err := s.verify(token)
+	if err != nil {
+		// 已经无效的 token 再登出一次不算错误，幂等返回成功，
+		// 避免前端重复点击登出时报错。
+		writeJSON(w, http.StatusOK, envelope{
+			"revoked": false,
+			"reason":  "token already invalid: " + err.Error(),
+		})
+		return
+	}
+	exp := time.Unix(claims.Exp, 0)
+	s.revoke(token, exp)
+	writeJSON(w, http.StatusOK, envelope{
+		"revoked":     true,
+		"subject":     claims.Sub,
+		"revoked_until": exp.UTC().Format(time.RFC3339),
+		"note":        "该 token 在到期前不再被接受；请同时丢弃本地副本",
+	})
+}
+
+// tokensHandler 展示当前 token 的元信息与吊销表概况。
+//
+// 刻意不返回 token 原文或签名，只给指纹前缀，便于运维核对
+// 「某个 token 是否已登出」而不泄露凭证。
+func (s *server) tokensHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, "GET")
+		return
+	}
+	token := bearerToken(r)
+
+	var current envelope
+	if token != "" {
+		if claims, err := s.verify(token); err == nil {
+			fp := tokenFingerprint(token)
+			current = envelope{
+				"fingerprint": fp[:16],
+				"subject":     claims.Sub,
+				"role":        claims.Role,
+				"namespaces":  claims.NSS,
+				"issued_at":   time.Unix(claims.Iat, 0).UTC().Format(time.RFC3339),
+				"expires_at":  time.Unix(claims.Exp, 0).UTC().Format(time.RFC3339),
+				"issuer":      claims.Iss,
+			}
+		} else {
+			current = envelope{"valid": false, "error": err.Error()}
+		}
+	}
+
+	// 吊销表概况：只给数量与最近到期时间，不列全部指纹
+	s.mu.RLock()
+	n := len(s.revoked)
+	var latest time.Time
+	for _, exp := range s.revoked {
+		if exp.After(latest) {
+			latest = exp
+		}
+	}
+	s.mu.RUnlock()
+
+	revokedInfo := envelope{"count": n}
+	if n > 0 {
+		revokedInfo["latest_expiry"] = latest.UTC().Format(time.RFC3339)
+	}
+
+	writeJSON(w, http.StatusOK, envelope{
+		"current":         current,
+		"revoked":         revokedInfo,
+		"ttl_seconds":     int64(s.ttl.Seconds()),
+		"issuer":          s.issuer,
+		"note":            "无状态 token；logout 通过吊销表生效，进程重启后吊销表清空",
+	})
+}
+
 // ---------------------------------------------------------------- 鉴权判定
 
 func (s *server) authzCheckHandler(w http.ResponseWriter, r *http.Request) {
@@ -390,6 +570,50 @@ func (s *server) rolesHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, envelope{"roles": out})
 }
 
+// permissionsHandler 返回完整的「角色 → 权限」矩阵。
+//
+// 与 /authz/roles 的区别：roles 是逐角色列表（适合前端下拉），
+// permissions 是按 action 反查「哪些角色能做这件事」（适合排查
+// 「为什么这个用户点不了删除」）。两者数据同源，视图不同。
+func (s *server) permissionsHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, "GET")
+		return
+	}
+
+	// action -> 拥有它的角色列表
+	byAction := map[string][]string{}
+	for role, perms := range rolePermissions {
+		for p := range perms {
+			byAction[p] = append(byAction[p], role)
+		}
+	}
+	actions := make([]string, 0, len(byAction))
+	for a := range byAction {
+		actions = append(actions, a)
+	}
+	sort.Strings(actions)
+
+	items := make([]envelope, 0, len(actions))
+	for _, a := range actions {
+		roles := byAction[a]
+		sort.Strings(roles)
+		items = append(items, envelope{"action": a, "roles": roles})
+	}
+
+	roles := make([]string, 0, len(rolePermissions))
+	for n := range rolePermissions {
+		roles = append(roles, n)
+	}
+	sort.Strings(roles)
+
+	writeJSON(w, http.StatusOK, envelope{
+		"roles":       roles,
+		"total_actions": len(items),
+		"actions":     items,
+	})
+}
+
 // allow 实现「角色权限 + 命名空间边界」两段判定。
 func allow(role string, nss []string, action, namespace string) (bool, string) {
 	perms, ok := rolePermissions[role]
@@ -434,11 +658,26 @@ type claims struct {
 	Exp  int64    `json:"exp"`
 	Iat  int64    `json:"iat"`
 	Iss  string   `json:"iss"`
+	// Jti 是每个 token 的唯一标识。
+	//
+	// 为什么必须有：签名是确定性的（同一密钥 + 同一 payload → 同一 token）。
+	// 没有随机成分时，同一秒内为同一用户重新登录会签出与原 token
+	// 逐字节相同的字符串。而吊销表按 token 指纹记账，于是「登出后马上
+	// 重新登录」会拿到一个仍在吊销表里的 token，表现为登录成功但立刻
+	// 401 —— 这个 bug 正是单元测试抓出来的。
+	//
+	// 加一个随机 jti 后，每次签发的 token 都不相同，重新登录必然拿到
+	// 未被吊销的新 token；吊销也只影响被登出的那一个。
+	Jti string `json:"jti,omitempty"`
 }
 
 // sign 生成 `base64url(payload).base64url(hmac)` 形式 token。
 func (s *server) sign(sub, role string, nss []string, exp time.Time) (string, error) {
-	c := claims{Sub: sub, Role: role, NSS: nss, Exp: exp.Unix(), Iat: time.Now().Unix(), Iss: s.issuer}
+	c := claims{
+		Sub: sub, Role: role, NSS: nss,
+		Exp: exp.Unix(), Iat: time.Now().Unix(), Iss: s.issuer,
+		Jti: randomID(),
+	}
 	payload, err := json.Marshal(c)
 	if err != nil {
 		return "", err
@@ -450,11 +689,32 @@ func (s *server) sign(sub, role string, nss []string, exp time.Time) (string, er
 	return body + "." + sig, nil
 }
 
+// randomID 生成 128 bit 随机标识，用作 token 的 jti。
+//
+// 取随机失败时退化为时间戳计数：宁可 token 唯一性略降，
+// 也不能让登录直接失败（登录链路不该被一个随机源问题打死）。
+var idCounter uint64
+
+func randomID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("t%d-%d", time.Now().UnixNano(), atomic.AddUint64(&idCounter, 1))
+	}
+	return hex.EncodeToString(b[:])
+}
+
 func (s *server) verify(token string) (*claims, error) {
 	token = strings.TrimSpace(strings.TrimPrefix(token, "Bearer "))
 	if token == "" {
 		return nil, fmt.Errorf("missing token")
 	}
+
+	// 先查吊销表。放在解析之前，吊销的 token 不必再做 HMAC 校验，
+	// 也避免「已登出的 token 仍能通过签名校验」这种令人困惑的中间状态。
+	if s.isRevoked(token) {
+		return nil, fmt.Errorf("token revoked")
+	}
+
 	parts := strings.Split(token, ".")
 	if len(parts) != 2 {
 		return nil, fmt.Errorf("malformed token")

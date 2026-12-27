@@ -36,6 +36,47 @@ func TestClassifyEndpoint(t *testing.T) {
 	}
 }
 
+func TestEndpointExemptionFor(t *testing.T) {
+	cases := []struct {
+		name      string
+		namespace string
+		svcName   string
+		wantMatch bool
+	}{
+		// 应豁免：控制面 host 进程形态的 Service，selector 永远匹配不到 Pod
+		{"controller-manager", "kube-system", "kube-prometheus-stack-kube-controller-manager", true},
+		{"scheduler", "kube-system", "kube-prometheus-stack-kube-scheduler", true},
+		{"etcd", "kube-system", "kube-prometheus-stack-kube-etcd", true},
+		// 应豁免：Longhorn RWX share-manager 代理
+		{"longhorn pvc 代理", "longhorn-system", "pvc-2f4f0aa7-a4c7-43ce-b67d-d1e73754b3f2", true},
+
+		// 绝不能豁免：这些真空端点必须继续报出来
+		{"真实业务空端点", "cloudops-dev", "cloudops-gateway", false},
+		{"非 kube-system 下的同名", "production", "kube-prometheus-stack-kube-etcd", false},
+		{"longhorn 别的 Service", "longhorn-system", "longhorn-backend", false},
+		{"pvc- 前缀但不在 longhorn-system", "default", "pvc-fake", false},
+	}
+	for _, c := range cases {
+		got := endpointExemptionFor(c.namespace, c.svcName)
+		if (got != "") != c.wantMatch {
+			t.Errorf("%s: endpointExemptionFor(%q, %q) = %q, wantMatch=%v",
+				c.name, c.namespace, c.svcName, got, c.wantMatch)
+		}
+	}
+}
+
+// TestReservedKeepsRealEmptyReported 守住最关键的一条：
+// 豁免只能吃掉结构性的空，真实业务空端点必须仍然是 empty。
+func TestReservedKeepsRealEmptyReported(t *testing.T) {
+	status, _ := classifyEndpoint("ClusterIP", true, 0, 0)
+	if status != "empty" {
+		t.Fatalf("前置假设失败：空端点应为 empty，得到 %q", status)
+	}
+	if endpointExemptionFor("cloudops-dev", "cloudops-gateway") != "" {
+		t.Fatal("cloudops-dev/cloudops-gateway 被错误豁免，真实故障会漏报")
+	}
+}
+
 func TestPolicyVerdict(t *testing.T) {
 	cases := []struct {
 		action string

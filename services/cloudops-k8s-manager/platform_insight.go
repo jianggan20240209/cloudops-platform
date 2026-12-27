@@ -126,7 +126,7 @@ func endpointsHandler(k *kubeClient, w http.ResponseWriter, r *http.Request) {
 		StatusReason string `json:"statusReason,omitempty"`
 	}
 	out := make([]view, 0, len(svcList.Items))
-	emptyCount, degradedCount := 0, 0
+	emptyCount, degradedCount, reservedCount := 0, 0, 0
 	for _, it := range svcList.Items {
 		key := epKey{it.Metadata.Namespace, it.Metadata.Name}
 		v := view{
@@ -138,17 +138,21 @@ func endpointsHandler(k *kubeClient, w http.ResponseWriter, r *http.Request) {
 			SpreadNodes: len(nodes[key]),
 			HasSelector: len(it.Spec.Selector) > 0,
 		}
-		switch {
-		case it.Spec.Type == "ExternalName":
-			v.Status, v.StatusReason = classifyEndpoint("ExternalName", v.HasSelector, v.Ready, v.NotReady)
-		default:
-			v.Status, v.StatusReason = classifyEndpoint(it.Spec.Type, v.HasSelector, v.Ready, v.NotReady)
+		v.Status, v.StatusReason = classifyEndpoint(it.Spec.Type, v.HasSelector, v.Ready, v.NotReady)
+		// 结构上就该空的（控制面 host 进程、Longhorn RWX 代理）改判 reserved，
+		// 否则每天稳定 7 条假警报，工具会失去可信度。
+		if v.Status == "empty" {
+			if reason := endpointExemptionFor(v.Namespace, v.Name); reason != "" {
+				v.Status, v.StatusReason = "reserved", reason
+			}
 		}
 		switch v.Status {
 		case "empty":
 			emptyCount++
 		case "degraded":
 			degradedCount++
+		case "reserved":
+			reservedCount++
 		}
 		out = append(out, v)
 	}
@@ -172,7 +176,7 @@ func endpointsHandler(k *kubeClient, w http.ResponseWriter, r *http.Request) {
 				return 1
 			case "ok":
 				return 2
-			default:
+			default: // external / reserved 排最后
 				return 3
 			}
 		}
@@ -189,9 +193,10 @@ func endpointsHandler(k *kubeClient, w http.ResponseWriter, r *http.Request) {
 		"total":     len(out),
 		"empty":     emptyCount,
 		"degraded":  degradedCount,
+		"reserved":  reservedCount,
 		"items":     out,
 		"generated": nowRFC3339(),
-		"note":      "ready=0 且 selector 非空 → 该 Service 现在访问一定失败",
+		"note":      "ready=0 且 selector 非空 → 该 Service 现在访问一定失败；reserved 为结构上就该空的豁免项",
 	})
 }
 
@@ -687,6 +692,7 @@ func argocdAppsHandler(k *kubeClient, w http.ResponseWriter, r *http.Request) {
 //	degraded  有 ready 端点，但还有 notReady（滚动/重启中）
 //	empty     selector 在但一个 ready 都没有 → 访问必然 503（最需要关注）
 //	external  无 selector 或 ExternalName，端点不由 controller 维护
+//	reserved  结构上就该是空的（见 endpointExemptions），不算故障
 func classifyEndpoint(svcType string, hasSelector bool, ready, notReady int) (string, string) {
 	switch {
 	case svcType == "ExternalName":
@@ -700,6 +706,73 @@ func classifyEndpoint(svcType string, hasSelector bool, ready, notReady int) (st
 	default:
 		return "ok", ""
 	}
+}
+
+// endpointExemption 描述「结构上就该空着」的 Service。
+//
+// 为什么需要这张表：不带豁免时本集群会稳定报 7 条 empty，全是假警报 ——
+//   · kube-prometheus-stack-kube-{controller-manager,scheduler,etcd,proxy}
+//     是 kube-prometheus-stack 默认给「host 进程形态的控制面」建的 Service。
+//     这几个组件在本集群是 systemd 进程而不是 Pod，selector 永远匹配不到；
+//     真正抓 etcd 指标走的是手工 Endpoints 的 kube-etcd-host（E-12）。
+//   · longhorn-system/pvc-* 是 Longhorn 给 RWX 卷自动建的 share-manager 代理
+//     Service，只有该卷被 RWX 挂载时才有端点，平时为空是正常的。
+//
+// 假警报比不报警更有害：每天都报 7 条，人就再也不看了。
+// 所以这些归入 reserved，单独计数，不混进 empty。
+type endpointExemption struct {
+	Namespaces []string   // 空表示不限 namespace
+	NamePrefix []string   // 名字前缀
+	ExactNames []string   // 精确名字
+	Reason     string
+}
+
+var endpointExemptions = []endpointExemption{
+	{
+		Namespaces: []string{"kube-system"},
+		ExactNames: []string{
+			"kube-prometheus-stack-kube-controller-manager",
+			"kube-prometheus-stack-kube-scheduler",
+			"kube-prometheus-stack-kube-proxy",
+			"kube-prometheus-stack-kube-etcd",
+			"kube-prometheus-stack-kube-etcd-client",
+		},
+		Reason: "控制面为 systemd 进程而非 Pod，selector 永远匹配不到；etcd 指标走 kube-etcd-host（E-12）",
+	},
+	{
+		Namespaces: []string{"longhorn-system"},
+		NamePrefix: []string{"pvc-"},
+		Reason:     "Longhorn RWX share-manager 代理 Service，仅卷被 RWX 挂载时才有端点",
+	},
+}
+
+// endpointExemptionFor 返回匹配的豁免理由；无匹配返回空串。
+func endpointExemptionFor(namespace, name string) string {
+	for _, ex := range endpointExemptions {
+		if len(ex.Namespaces) > 0 {
+			matched := false
+			for _, ns := range ex.Namespaces {
+				if ns == namespace {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		for _, exact := range ex.ExactNames {
+			if exact == name {
+				return ex.Reason
+			}
+		}
+		for _, prefix := range ex.NamePrefix {
+			if strings.HasPrefix(name, prefix) {
+				return ex.Reason
+			}
+		}
+	}
+	return ""
 }
 
 // policyVerdict 判定单条 Kyverno 策略的风险级别。
