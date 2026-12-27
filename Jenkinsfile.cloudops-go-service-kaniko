@@ -290,9 +290,48 @@ EOF
                       K8S_SA_CA="/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
                       for i in $(seq 1 40); do
                         APP_JSON="$(curl -fsS --cacert "${K8S_SA_CA}" -H "Authorization: Bearer ${K8S_SA_TOKEN}" "${APP_API}")"
-                        COMPACT="$(printf '%s' "${APP_JSON}" | tr -d '\\n\\r\\t')"
-                        SYNC="$(printf '%s' "${COMPACT}" | sed -n 's/.*"sync":{"status":"\\([^"]*\\)".*/\\1/p' | head -n 1)"
-                        HEALTH="$(printf '%s' "${COMPACT}" | sed -n 's/.*"health":{"status":"\\([^"]*\\)".*/\\1/p' | head -n 1)"
+                        # 提取 status.sync.status 与 status.health.status。
+                        #
+                        # 三个必须注意的坑（任一踩中都会让这里永远读不到值）：
+                        # 1) Argo 返回缩进 JSON，`"sync": {` 中间有空格，
+                        #    所以不能只 `tr -d '\n\r\t'`，必须连空格一起去掉。
+                        # 2) Application 里 `"sync":{` 出现两次：
+                        #    status.operationState.operation.sync（同步请求参数，无 status 字段）
+                        #    和 status.sync（同步结果）。要取**最后一个**。
+                        # 3) sync/health 对象内部还有嵌套对象，用 `[^}]*` 会在
+                        #    第一个内层 } 处截断，必须按花括号深度配对。
+                        #
+                        # curl 镜像里没有 jq / python3，只能用 awk 做上面三件事。
+                        read_section_status() {
+                          _key="$1"
+                          printf '%s' "${APP_JSON}" | tr -d ' \n\r\t' | awk -v key="${_key}" '
+                          {
+                            pat = "\"" key "\":{"
+                            last = 0; from = 1
+                            while (1) {
+                              s = index(substr($0, from), pat)
+                              if (s == 0) break
+                              last = from + s - 1
+                              from = last + length(pat)
+                            }
+                            if (last == 0) { print "NOKEY"; exit }
+                            str = substr($0, last + length(pat))
+                            depth = 1; out = ""
+                            for (i = 1; i <= length(str); i++) {
+                              ch = substr(str, i, 1)
+                              out = out ch
+                              if (ch == "{") depth++
+                              else if (ch == "}") { depth--; if (depth == 0) break }
+                            }
+                            p = index(out, "\"status\":\"")
+                            if (p == 0) { print "NOSTATUS"; exit }
+                            rest = substr(out, p + 10)
+                            q = index(rest, "\"")
+                            if (q > 1) print substr(rest, 1, q - 1); else print "EMPTY"
+                          }'
+                        }
+                        SYNC="$(read_section_status sync)"
+                        HEALTH="$(read_section_status health)"
                         echo "attempt=${i} sync=${SYNC:-unknown} health=${HEALTH:-unknown}"
                         if [ "${SYNC}" = "Synced" ] && [ "${HEALTH}" = "Healthy" ]; then
                           echo "${APP_NAME} synced and healthy"
