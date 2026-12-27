@@ -282,66 +282,81 @@ EOF
         stage('Verify Rollout') {
             when { expression { params.UPDATE_ARGOCD } }
             steps {
+                // Argo 状态解析放在独立脚本里，用 writeFile 落地后再执行。
+                //
+                // 为什么不直接内联在 sh ''' ''' 里：Groovy 会把 awk 程序里的
+                // `{`、`${...}` 当自己的语法/插值，实测会在
+                // `if (last == 0) { print ... }` 处报
+                // `syntax error: unexpected "{" (expecting "do")`。
+                // 独立文件 + 单引号 heredoc 才能让 shell 原样拿到这段 awk。
+                writeFile file: 'argo-wait.sh', text: '''#!/bin/sh
+# 等 Argo Application 进入 Synced + Healthy。
+#
+# 提取 status.sync.status / status.health.status 有三个必须注意的坑：
+# 1) Argo 返回缩进 JSON，`"sync": {` 中间有空格，
+#    所以不能只删 \\n\\r\\t，必须连空格一起去掉。
+# 2) Application 里 `"sync":{` 出现两次：
+#    status.operationState.operation.sync（同步请求参数，无 status 字段）
+#    与 status.sync（同步结果）。必须取**最后一次**出现的对象。
+# 3) sync/health 对象内部还有嵌套对象（comparedTo / revisions / source 等），
+#    用 [^}]* 会在第一个内层 } 处截断，必须按花括号深度配对。
+#
+# curl 镜像里没有 jq / python3，因此只能靠 tr + awk 完成上面三件事。
+set -eu
+
+APP_API="https://kubernetes.default.svc/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/${APP_NAME}"
+K8S_SA_TOKEN="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)"
+K8S_SA_CA="/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+
+extract_status() {
+  printf '%s' "$1" | tr -d ' \\n\\r\\t' | awk -v key="$2" '
+  {
+    pat = "\\"" key "\\":{"
+    last = 0
+    from = 1
+    while (1) {
+      s = index(substr($0, from), pat)
+      if (s == 0) break
+      last = from + s - 1
+      from = last + length(pat)
+    }
+    if (last == 0) { print "NOKEY"; exit }
+    str = substr($0, last + length(pat))
+    depth = 1
+    out = ""
+    for (i = 1; i <= length(str); i++) {
+      ch = substr(str, i, 1)
+      out = out ch
+      if (ch == "{") depth++
+      else if (ch == "}") { depth--; if (depth == 0) break }
+    }
+    p = index(out, "\\"status\\":\\"")
+    if (p == 0) { print "NOSTATUS"; exit }
+    rest = substr(out, p + 10)
+    q = index(rest, "\\"")
+    if (q > 1) print substr(rest, 1, q - 1)
+    else print "EMPTY"
+  }'
+}
+
+i=0
+while [ "$i" -lt 40 ]; do
+  i=$((i + 1))
+  APP_JSON="$(curl -fsS --cacert "${K8S_SA_CA}" -H "Authorization: Bearer ${K8S_SA_TOKEN}" "${APP_API}")"
+  SYNC="$(extract_status "${APP_JSON}" sync)"
+  HEALTH="$(extract_status "${APP_JSON}" health)"
+  echo "attempt=${i} sync=${SYNC} health=${HEALTH}"
+  if [ "${SYNC}" = "Synced" ] && [ "${HEALTH}" = "Healthy" ]; then
+    echo "${APP_NAME} synced and healthy"
+    exit 0
+  fi
+  sleep 5
+done
+echo "Timed out waiting for ${APP_NAME} (last sync=${SYNC} health=${HEALTH})"
+exit 1
+'''
                 container('curl') {
-                    sh '''
-                      set -eu
-                      APP_API="https://kubernetes.default.svc/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/${APP_NAME}"
-                      K8S_SA_TOKEN="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)"
-                      K8S_SA_CA="/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
-                      for i in $(seq 1 40); do
-                        APP_JSON="$(curl -fsS --cacert "${K8S_SA_CA}" -H "Authorization: Bearer ${K8S_SA_TOKEN}" "${APP_API}")"
-                        # 提取 status.sync.status 与 status.health.status。
-                        #
-                        # 三个必须注意的坑（任一踩中都会让这里永远读不到值）：
-                        # 1) Argo 返回缩进 JSON，`"sync": {` 中间有空格，
-                        #    所以不能只 `tr -d '\n\r\t'`，必须连空格一起去掉。
-                        # 2) Application 里 `"sync":{` 出现两次：
-                        #    status.operationState.operation.sync（同步请求参数，无 status 字段）
-                        #    和 status.sync（同步结果）。要取**最后一个**。
-                        # 3) sync/health 对象内部还有嵌套对象，用 `[^}]*` 会在
-                        #    第一个内层 } 处截断，必须按花括号深度配对。
-                        #
-                        # curl 镜像里没有 jq / python3，只能用 awk 做上面三件事。
-                        read_section_status() {
-                          _key="$1"
-                          printf '%s' "${APP_JSON}" | tr -d ' \n\r\t' | awk -v key="${_key}" '
-                          {
-                            pat = "\"" key "\":{"
-                            last = 0; from = 1
-                            while (1) {
-                              s = index(substr($0, from), pat)
-                              if (s == 0) break
-                              last = from + s - 1
-                              from = last + length(pat)
-                            }
-                            if (last == 0) { print "NOKEY"; exit }
-                            str = substr($0, last + length(pat))
-                            depth = 1; out = ""
-                            for (i = 1; i <= length(str); i++) {
-                              ch = substr(str, i, 1)
-                              out = out ch
-                              if (ch == "{") depth++
-                              else if (ch == "}") { depth--; if (depth == 0) break }
-                            }
-                            p = index(out, "\"status\":\"")
-                            if (p == 0) { print "NOSTATUS"; exit }
-                            rest = substr(out, p + 10)
-                            q = index(rest, "\"")
-                            if (q > 1) print substr(rest, 1, q - 1); else print "EMPTY"
-                          }'
-                        }
-                        SYNC="$(read_section_status sync)"
-                        HEALTH="$(read_section_status health)"
-                        echo "attempt=${i} sync=${SYNC:-unknown} health=${HEALTH:-unknown}"
-                        if [ "${SYNC}" = "Synced" ] && [ "${HEALTH}" = "Healthy" ]; then
-                          echo "${APP_NAME} synced and healthy"
-                          exit 0
-                        fi
-                        sleep 5
-                      done
-                      echo "Timed out waiting for ${APP_NAME}"
-                      exit 1
-                    '''
+                    sh 'chmod +x "${WORKSPACE}/argo-wait.sh" && sh "${WORKSPACE}/argo-wait.sh"'
                 }
             }
         }
