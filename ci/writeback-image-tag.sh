@@ -19,16 +19,18 @@ GH_SSH_REPO="git@github.com:jianggan20240209/cloudops-gitops.git"
 GH_HTTPS_REPO="https://github.com/jianggan20240209/cloudops-gitops.git"
 
 # 选择远端：SSH key 可用则优先
+SSH_DIR="${HOME:-/home/jenkins}/.ssh"
 if [ -n "${GITOPS_REPO:-}" ]; then
   REPO_URL="${GITOPS_REPO}"
-elif [ -r "${HOME}/.ssh/id_rsa" ]; then
+elif [ -r "${SSH_DIR}/id_rsa" ]; then
   REPO_URL="${GH_SSH_REPO}"
-  export GIT_SSH_COMMAND="ssh -i ${HOME}/.ssh/id_rsa -o UserKnownHostsFile=${HOME}/.ssh/known_hosts -o StrictHostKeyChecking=yes"
+  export GIT_SSH_COMMAND="ssh -i ${SSH_DIR}/id_rsa -o UserKnownHostsFile=${SSH_DIR}/known_hosts -o StrictHostKeyChecking=yes"
 else
   GH_USER="${GH_USER:?无 SSH key 时必须提供 GH_USER}"
   GH_TOKEN="${GH_TOKEN:?无 SSH key 时必须提供 GH_TOKEN}"
   REPO_URL="https://${GH_USER}:${GH_TOKEN}@github.com/jianggan20240209/cloudops-gitops.git"
 fi
+echo "[writeback] SSH key 检查: ${SSH_DIR}/id_rsa readable=$([ -r "${SSH_DIR}/id_rsa" ] && echo yes || echo no)"
 echo "[writeback] 使用远端 ${REPO_URL%%@*}@..."
 
 CANDIDATES="
