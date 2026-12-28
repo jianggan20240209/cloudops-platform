@@ -58,12 +58,16 @@ git add "${VALUES_PATH}"
 git commit --trailer "Co-authored-by: Grok Build <cursoragent@cursor.com>" -q -m "chore(gitops): ${SVC} imageTag ${OLD:-<empty>} -> ${TAG} [skip ci]"
 
 for i in 1 2 3; do
+  PUSH_LOG="$(mktemp)"
   if git -c http.version=HTTP/1.1 -c http.lowSpeedLimit=0 -c http.lowSpeedTime=999999 \
-       push -q origin "HEAD:${BRANCH}" 2>/dev/null; then
+       push -q origin "HEAD:${BRANCH}" 2>"${PUSH_LOG}"; then
     echo "[writeback] 已回写并推送 ${SVC}=${TAG}（第 ${i} 次尝试成功）"
     exit 0
   fi
-  echo "[writeback] 推送失败（第 ${i} 次），5s 后重试"
+  echo "[writeback] 推送失败（第 ${i} 次）："
+  sed 's/[A-Za-z0-9_\-]\{20,\}/<redacted>/g' "${PUSH_LOG}" | head -5
+  rm -f "${PUSH_LOG}"
+  sleep 5
   sleep 5
 done
 
