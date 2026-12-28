@@ -175,46 +175,25 @@ EOF
             }
         }
 
-        stage('Update Argo CD Helm Parameter') {
+        // 镜像 tag 的唯一事实来源是 cloudops-gitops 仓库的 values 文件。
+        // 旧实现直接 PATCH 集群里的 Application.spec.source.helm.parameters，
+        // 而 Application 本身由 GitOps 托管且开了 selfHeal，
+        // 运行时改动会被立刻回滚，导致「构建成功但 Pod 仍是旧镜像」。
+        stage('Write Back Image Tag To GitOps') {
             steps {
-                script {
-                    writeFile file: 'argocd-image-tag-patch.json', text: groovy.json.JsonOutput.toJson([
-                        spec: [
-                            source: [
-                                helm: [
-                                    parameters: [
-                                        [name: 'app.imageTag', value: env.IMAGE_TAG, forceString: true]
-                                    ]
-                                ]
-                            ]
-                        ]
-                    ])
-                }
-                container('curl') {
-                    sh '''
-                      set -eu
-                      K8S_SA_TOKEN="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)"
-                      K8S_SA_CA="/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
-                      echo "Patch Argo CD application ${ARGOCD_APP_NAME} imageTag=${IMAGE_TAG}"
-                      curl -fsS --cacert "${K8S_SA_CA}" \
-                        -H "Authorization: Bearer ${K8S_SA_TOKEN}" \
-                        -H "Content-Type: application/merge-patch+json" \
-                        -X PATCH \
-                        --data @"${WORKSPACE}/argocd-image-tag-patch.json" \
-                        "${K8S_ARGOCD_APP_API}"
-
-                      APP_JSON="$(curl -fsS --cacert "${K8S_SA_CA}" \
-                        -H "Authorization: Bearer ${K8S_SA_TOKEN}" \
-                        "${K8S_ARGOCD_APP_API}")"
-                      APP_COMPACT="$(printf '%s' "${APP_JSON}" | tr -d '\\n\\r\\t ')"
-                      CURRENT_TAG="$(printf '%s' "${APP_COMPACT}" | sed 's/"status":{.*$//' | sed -n 's/.*"name":"app.imageTag","value":"\\([^"]*\\)".*/\\1/p' | head -n 1)"
-                      if [ "${CURRENT_TAG}" != "${IMAGE_TAG}" ]; then
-                        echo "Failed to update app.imageTag: expected ${IMAGE_TAG}, got ${CURRENT_TAG:-<empty>}"
-                        printf '%s\n' "${APP_JSON}"
-                        exit 1
-                      fi
-                      echo "Argo CD app.imageTag updated to ${IMAGE_TAG}"
-                    '''
+                container('jnlp') {
+                    withCredentials([
+                        string(credentialsId: 'github-user', variable: 'GH_USER'),
+                        string(credentialsId: 'github-token', variable: 'GH_TOKEN')
+                    ]) {
+                        sh """
+                          set -eu
+                          export GITOPS_SVC=cloudops-gateway
+                          export GITOPS_TAG=\${IMAGE_TAG}
+                          export GITOPS_BRANCH=main
+                          bash "\${WORKSPACE}/ci/writeback-image-tag.sh"
+                        """
+                    }
                 }
             }
         }

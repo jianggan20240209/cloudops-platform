@@ -102,6 +102,7 @@ spec:
         string(name: 'IMAGE_TAG', defaultValue: '', description: '镜像 tag，留空则用 main-<BUILD_NUMBER>')
         string(name: 'ARGOCD_APP', defaultValue: '', description: 'Argo CD Application 名，留空则用 <SERVICE>-dev')
         booleanParam(name: 'UPDATE_ARGOCD', defaultValue: true, description: '是否更新 Argo app.imageTag 并同步')
+        booleanParam(name: 'WRITE_BACK_GITOPS', defaultValue: true, description: '是否把新镜像 tag 回写 cloudops-gitops（唯一事实来源，必须开）')
     }
 
     options {
@@ -115,6 +116,8 @@ spec:
         IMAGE_ORG = "cloudops"
         GO_BUILD_IMAGE = "harbor-server.jianggan.cn/library/golang:1.23-alpine"
         ARGOCD_SERVER = "https://argocd.jianggan.cn"
+        GITOPS_REPO = "https://github.com/jianggan20240209/cloudops-gitops.git"
+        GITOPS_BRANCH = "main"
         GIT_CONFIG_COUNT = '3'
         GIT_CONFIG_KEY_0 = 'http.version'
         GIT_CONFIG_VALUE_0 = 'HTTP/1.1'
@@ -209,48 +212,36 @@ EOF
             }
         }
 
-        stage('Update Argo CD Image Tag') {
-            when { expression { params.UPDATE_ARGOCD } }
+        // 关键修复：镜像 tag 的唯一事实来源必须是 cloudops-gitops 仓库。
+        //
+        // 旧实现直接 PATCH 集群里的 Argo Application.spec.source.helm.parameters，
+        // 这在 Argo 开启 selfHeal 时会被立刻回滚：Application 本身也由 GitOps 仓库托管，
+        // selfHeal 一旦发现运行时与 Git 不一致就把 imageTag 改回 Git 里的旧值，
+        // 表现为「镜像构建成功了，但 Pod 一直是旧版本」，且每次新构建都要人工改两处
+        // （values/<svc>.yaml 和 application/<svc>-dev.yaml）。
+        //
+        // 新实现：只改 Git（values 文件），再让 Argo 自己同步。
+        // Application 里的 parameters 覆盖已全部删除，values 成为唯一来源。
+        // 镜像 tag 的唯一事实来源是 cloudops-gitops 仓库的 values 文件。
+        // 旧实现直接 PATCH 集群里的 Application，但 Application 本身由 GitOps 托管且开了
+        // selfHeal，运行时改动会被立刻回滚 -> 「构建成功但 Pod 仍是旧镜像」。
+        stage('Write Back Image Tag To GitOps') {
+            when { expression { params.WRITE_BACK_GITOPS } }
             steps {
-                script {
-                    writeFile file: 'argocd-image-tag-patch.json', text: groovy.json.JsonOutput.toJson([
-                        spec: [
-                            source: [
-                                helm: [
-                                    parameters: [
-                                        [name: 'app.imageTag', value: env.TAG, forceString: true]
-                                    ]
-                                ]
-                            ]
-                        ]
-                    ])
-                }
-                container('curl') {
-                    sh '''
-                      set -eu
-                      APP_API="https://kubernetes.default.svc/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/${APP_NAME}"
-                      K8S_SA_TOKEN="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)"
-                      K8S_SA_CA="/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
-                      echo "Patch ${APP_NAME} imageTag=${TAG}"
-                      curl -fsS --cacert "${K8S_SA_CA}" \
-                        -H "Authorization: Bearer ${K8S_SA_TOKEN}" \
-                        -H "Content-Type: application/merge-patch+json" \
-                        -X PATCH \
-                        --data @"${WORKSPACE}/argocd-image-tag-patch.json" \
-                        "${APP_API}"
-
-                      APP_JSON="$(curl -fsS --cacert "${K8S_SA_CA}" \
-                        -H "Authorization: Bearer ${K8S_SA_TOKEN}" \
-                        "${APP_API}")"
-                      APP_COMPACT="$(printf '%s' "${APP_JSON}" | tr -d '\\n\\r\\t ')"
-                      CURRENT_TAG="$(printf '%s' "${APP_COMPACT}" | sed 's/"status":{.*$//' | sed -n 's/.*"name":"app.imageTag","value":"\\([^"]*\\)".*/\\1/p' | head -n 1)"
-                      if [ "${CURRENT_TAG}" != "${TAG}" ]; then
-                        echo "Failed to update app.imageTag: expected ${TAG}, got ${CURRENT_TAG:-<empty>}"
-                        printf '%s\\n' "${APP_JSON}"
-                        exit 1
-                      fi
-                      echo "Argo CD app.imageTag updated to ${TAG}"
-                    '''
+                // 必须在 jnlp 容器执行：kaniko 镜像里没有 git（实测 which git -> not found）
+                container('jnlp') {
+                    withCredentials([
+                        string(credentialsId: 'github-user', variable: 'GH_USER'),
+                        string(credentialsId: 'github-token', variable: 'GH_TOKEN')
+                    ]) {
+                        sh """
+                          set -eu
+                          export GITOPS_SVC=\${SVC}
+                          export GITOPS_TAG=\${TAG}
+                          export GITOPS_BRANCH=main
+                          bash "\${WORKSPACE}/ci/writeback-image-tag.sh"
+                        """
+                    }
                 }
             }
         }
@@ -258,6 +249,10 @@ EOF
         stage('Sync Argo CD Application') {
             when { expression { params.UPDATE_ARGOCD } }
             steps {
+                // Git 刚推上去，Argo 的 repo-server 有缓存与轮询间隔。
+                // 直接 hard refresh 偶尔会读到旧 commit，表现为「Synced 但镜像还是旧的」。
+                // 这里给 15s 让远端仓库与缓存稳定，再强制刷新。
+                sleep(time: 15, unit: 'SECONDS')
                 writeFile file: 'argocd-refresh-patch.json', text: '{"metadata":{"annotations":{"argocd.argoproj.io/refresh":"hard"}}}'
                 writeFile file: 'argocd-sync-patch.json', text: '{"operation":{"sync":{"revision":"main","prune":true}}}'
                 container('curl') {
