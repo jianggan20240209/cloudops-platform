@@ -182,10 +182,13 @@ EOF
         stage('Write Back Image Tag To GitOps') {
             steps {
                 container('jnlp') {
-                    withCredentials([
-                        string(credentialsId: 'github-user', variable: 'GH_USER'),
-                        string(credentialsId: 'github-token', variable: 'GH_TOKEN')
-                    ]) {
+                    // github-user 在 Jenkins 里是「Username with password」类型，
+                    // 用 string() 会报 "was expected StringCredentials"。
+                    withCredentials([usernamePassword(
+                        credentialsId: 'github-user',
+                        usernameVariable: 'GH_USER',
+                        passwordVariable: 'GH_TOKEN'
+                    )]) {
                         sh """
                           set -eu
                           export GITOPS_SVC=cloudops-gateway

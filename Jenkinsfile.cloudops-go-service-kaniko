@@ -230,10 +230,13 @@ EOF
             steps {
                 // 必须在 jnlp 容器执行：kaniko 镜像里没有 git（实测 which git -> not found）
                 container('jnlp') {
-                    withCredentials([
-                        string(credentialsId: 'github-user', variable: 'GH_USER'),
-                        string(credentialsId: 'github-token', variable: 'GH_TOKEN')
-                    ]) {
+                    // github-user 在 Jenkins 里是「Username with password」类型，
+                    // 用 string() 会报 "was expected StringCredentials"。
+                    withCredentials([usernamePassword(
+                        credentialsId: 'github-user',
+                        usernameVariable: 'GH_USER',
+                        passwordVariable: 'GH_TOKEN'
+                    )]) {
                         sh """
                           set -eu
                           export GITOPS_SVC=\${SVC}
