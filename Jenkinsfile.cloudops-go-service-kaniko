@@ -39,6 +39,10 @@ spec:
         periodSeconds: 10
         timeoutSeconds: 5
         failureThreshold: 6
+      volumeMounts:
+        - name: gitops-ssh
+          mountPath: /home/jenkins/.ssh
+          readOnly: true
     - name: kaniko
       image: harbor-server.jianggan.cn/kaniko/executor:v1.24.0-debug
       imagePullPolicy: IfNotPresent
@@ -84,6 +88,15 @@ spec:
         - name: workspace-volume
           mountPath: /home/jenkins/agent
   volumes:
+    - name: gitops-ssh
+      secret:
+        secretName: jenkins-gitops-ssh
+        defaultMode: 0400
+        items:
+          - key: ssh-privatekey
+            path: id_rsa
+          - key: known_hosts
+            path: known_hosts
     - name: docker-config
       secret:
         secretName: harbor-pull-secret

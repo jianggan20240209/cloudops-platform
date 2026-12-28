@@ -6,17 +6,30 @@
 #   只在运行时 PATCH spec.source.helm.parameters 会被 selfHeal 立刻改回 Git 里的旧 tag，
 #   表现为「CI 构建成功但 Pod 一直是旧镜像」，且每次发版都要人工改两处。
 #   让 Git 成为唯一事实来源后，selfHeal 变成保障而不是阻碍。
+#
+# 认证：优先 SSH（agent Pod 挂了 jenkins-gitops-ssh secret 到 ~/.ssh），
+#      其次 HTTPS + GH_USER/GH_TOKEN。
 set -euo pipefail
 
 SVC="${GITOPS_SVC:?必须设置 GITOPS_SVC}"
 TAG="${GITOPS_TAG:?必须设置 GITOPS_TAG}"
 BRANCH="${GITOPS_BRANCH:-main}"
 
-if [ -z "${GITOPS_REPO:-}" ]; then
-  GH_USER="${GH_USER:?GITOPS_REPO 未设置时必须提供 GH_USER}"
-  GH_TOKEN="${GH_TOKEN:?GITOPS_REPO 未设置时必须提供 GH_TOKEN}"
-  GITOPS_REPO="https://${GH_USER}:${GH_TOKEN}@github.com/jianggan20240209/cloudops-gitops.git"
+GH_SSH_REPO="git@github.com:jianggan20240209/cloudops-gitops.git"
+GH_HTTPS_REPO="https://github.com/jianggan20240209/cloudops-gitops.git"
+
+# 选择远端：SSH key 可用则优先
+if [ -n "${GITOPS_REPO:-}" ]; then
+  REPO_URL="${GITOPS_REPO}"
+elif [ -r "${HOME}/.ssh/id_rsa" ]; then
+  REPO_URL="${GH_SSH_REPO}"
+  export GIT_SSH_COMMAND="ssh -i ${HOME}/.ssh/id_rsa -o UserKnownHostsFile=${HOME}/.ssh/known_hosts -o StrictHostKeyChecking=yes"
+else
+  GH_USER="${GH_USER:?无 SSH key 时必须提供 GH_USER}"
+  GH_TOKEN="${GH_TOKEN:?无 SSH key 时必须提供 GH_TOKEN}"
+  REPO_URL="https://${GH_USER}:${GH_TOKEN}@github.com/jianggan20240209/cloudops-gitops.git"
 fi
+echo "[writeback] 使用远端 ${REPO_URL%%@*}@..."
 
 CANDIDATES="
 dev/backend/deployment/go/base/values/${SVC}.yaml
@@ -27,12 +40,14 @@ trap 'rm -rf "${WORK}"' EXIT
 
 cd "${WORK}"
 git init -q .
-git remote add origin "${GITOPS_REPO}"
+git remote add origin "${REPO_URL}"
 git config user.email "jenkins@jianggan.cn"
 git config user.name "jenkins-ci"
 
-git -c http.version=HTTP/1.1 -c http.lowSpeedLimit=0 -c http.lowSpeedTime=999999 \
-  fetch -q --depth 1 origin "${BRANCH}"
+GIT_NET_OPTS="-c http.version=HTTP/1.1 -c http.lowSpeedLimit=0 -c http.lowSpeedTime=999999"
+
+git ${GIT_NET_OPTS} fetch -q --depth 1 origin "${BRANCH}" 2>/dev/null \
+  || { echo "[writeback] fetch 失败"; exit 1; }
 git checkout -q -B "${BRANCH}" FETCH_HEAD
 
 VALUES_PATH=""
@@ -59,17 +74,16 @@ git commit --trailer "Co-authored-by: Grok Build <cursoragent@cursor.com>" -q -m
 
 for i in 1 2 3; do
   PUSH_LOG="$(mktemp)"
-  if git -c http.version=HTTP/1.1 -c http.lowSpeedLimit=0 -c http.lowSpeedTime=999999 \
-       push -q origin "HEAD:${BRANCH}" 2>"${PUSH_LOG}"; then
+  if git ${GIT_NET_OPTS} push -q origin "HEAD:${BRANCH}" 2>"${PUSH_LOG}"; then
     echo "[writeback] 已回写并推送 ${SVC}=${TAG}（第 ${i} 次尝试成功）"
+    rm -f "${PUSH_LOG}"
     exit 0
   fi
   echo "[writeback] 推送失败（第 ${i} 次）："
-  sed 's/[A-Za-z0-9_\-]\{20,\}/<redacted>/g' "${PUSH_LOG}" | head -5
+  sed -e 's/[A-Za-z0-9_-]\{24,\}/<redacted>/g' "${PUSH_LOG}" | head -5
   rm -f "${PUSH_LOG}"
-  sleep 5
   sleep 5
 done
 
-echo "[writeback] 推送三次均失败，请检查网络 / token 权限" >&2
+echo "[writeback] 推送三次均失败，请检查网络 / 凭证权限" >&2
 exit 1
