@@ -5,6 +5,11 @@ pipeline {
 apiVersion: v1
 kind: Pod
 spec:
+  # SSH 私钥来自 Secret，属主是 root；容器以 uid 1000 运行，
+  # 不加 fsGroup 会导致 key 不可读（实测 test -r 为 false，回写静默退回 HTTPS）
+  securityContext:
+    fsGroup: 1000
+
   serviceAccountName: jenkins-kaniko-agent
   imagePullSecrets:
     - name: harbor-pull-secret
@@ -74,7 +79,7 @@ spec:
     - name: gitops-ssh
       secret:
         secretName: jenkins-gitops-ssh
-        defaultMode: 0400
+        defaultMode: 0440
         items:
           - key: ssh-privatekey
             path: id_rsa
