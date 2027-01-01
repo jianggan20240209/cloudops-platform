@@ -42,10 +42,17 @@ func main() {
 	mux.HandleFunc("/api/v1/aiops/remediation/suggest", remediationSuggestHandler)
 	mux.HandleFunc("/api/v1/aiops/backup/jobs", backupJobsHandler)
 	mux.HandleFunc("/api/v1/aiops/retro/draft", retroDraftHandler)
+	mux.HandleFunc("/api/v1/aiops/llm/status", llmStatusHandler)
+	mux.HandleFunc("/api/v1/aiops/llm/chat", llmChatHandler)
 	mux.HandleFunc("/metrics", metricsHandler)
 	mux.HandleFunc("/", notFound)
 
-	logJSON("info", "service_starting", map[string]any{"addr": addr, "version": version})
+	cfg := loadLLMConfig()
+	logJSON("info", "service_starting", map[string]any{
+		"addr": addr, "version": version,
+		"llm_enabled": cfg.Enabled, "llm_model": cfg.Model,
+		"llm_base_url": cfg.BaseURL, "llm_api_key": cfg.MaskedAPIKey(),
+	})
 	if err := http.ListenAndServe(addr, requestLogger(mux)); err != nil {
 		logJSON("error", "service_stopped", map[string]any{"error": err.Error()})
 		os.Exit(1)
@@ -69,6 +76,14 @@ func notFound(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 404, envelope{"error": "not_found", "path": r.URL.Path})
 }
 
+// askHandler 是 AI 助手的主问答入口。
+//
+// 流程：本地 RAG 召回（永远执行）-> 有模型则让模型基于召回作答 -> 无模型则回退模板摘要。
+//
+// 为什么先本地召回再交给模型，而不是把问题直接丢给模型：
+//   - 检索结果作为【参考资料】注入，模型才不会凭参数量编造集群细节；
+//   - 命中为空时我们明确告知模型资料不足，避免它「自信地胡说」；
+//   - 检索始终在本地跑，模型挂了问答能力仍在（降级不失效）。
 func askHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, 405, envelope{"error": "method_not_allowed"})
@@ -76,6 +91,8 @@ func askHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Question string `json:"question"`
+		// 允许调用方显式要求只用本地检索（离线排查、对比模型效果时有用）
+		LocalOnly bool `json:"local_only"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
 	q := strings.TrimSpace(req.Question)
@@ -83,15 +100,141 @@ func askHandler(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, envelope{"error": "question_required"})
 		return
 	}
+
 	hits := searchKB(q, 3)
-	answer := synthesizeAnswer(q, hits)
+
+	cfg := loadLLMConfig()
+	if !cfg.Enabled || req.LocalOnly {
+		writeJSON(w, 200, envelope{
+			"service":     appName,
+			"mode":        "local_rag_fts",
+			"question":    q,
+			"answer":      synthesizeAnswer(q, hits),
+			"citations":   hits,
+			"llm_used":    false,
+			"llm_reason":  llmDisabledReason(cfg, req.LocalOnly),
+			"prompt_hint": "ADR-010: local keyword/FTS first; LLM optional later",
+		})
+		return
+	}
+
+	res, err := cfg.chat(r.Context(), buildRAGMessages(q, hits))
+	if err != nil {
+		// 模型失败不返回 5xx：问答是只读能力，降级比报错更有价值。
+		// 只把足够脱敏的原因带回前端，便于用户判断是 key 失效还是网络不通。
+		logJSON("warn", "llm_call_failed", map[string]any{
+			"question_len": len([]rune(q)), "error": err.Error(), "model": cfg.Model,
+		})
+		writeJSON(w, 200, envelope{
+			"service":    appName,
+			"mode":       "local_rag_fts",
+			"question":   q,
+			"answer":     synthesizeAnswer(q, hits),
+			"citations":  hits,
+			"llm_used":   false,
+			"llm_reason": "llm_call_failed: " + err.Error(),
+			"degraded":   true,
+		})
+		return
+	}
+
+	answer := res.Content
+	if answer == "" {
+		answer = synthesizeAnswer(q, hits)
+	}
+	logJSON("info", "llm_call_ok", map[string]any{
+		"model": res.Model, "prompt_tokens": res.PromptTokens,
+		"output_tokens": res.OutputTokens, "latency_ms": res.LatencyMs,
+		"reasoning_len": res.ReasoningLen, "finish_reason": res.FinishReason,
+	})
 	writeJSON(w, 200, envelope{
-		"service":  appName,
-		"mode":     "local_rag_fts",
-		"question": q,
-		"answer":   answer,
+		"service":   appName,
+		"mode":      "rag_plus_llm",
+		"question":  q,
+		"answer":    answer,
 		"citations": hits,
-		"prompt_hint": "ADR-010: local keyword/FTS first; LLM optional later",
+		"llm_used":  true,
+		"usage": map[string]any{
+			"model":         res.Model,
+			"prompt_tokens": res.PromptTokens,
+			"output_tokens": res.OutputTokens,
+			"total_tokens":  res.TotalTokens,
+			"latency_ms":    res.LatencyMs,
+			"finish_reason": res.FinishReason,
+			"truncated":     res.FinishReason == "length",
+		},
+		"policy": "回答仅供参考；变更类操作必须人工审批",
+	})
+}
+
+// llmDisabledReason 给出「为什么没用模型」的可读原因，便于前端提示。
+func llmDisabledReason(cfg LLMConfig, localOnly bool) string {
+	if localOnly {
+		return "local_only_requested"
+	}
+	if cfg.APIKey == "" {
+		return "llm_api_key_not_configured"
+	}
+	return "llm_disabled_by_config"
+}
+
+// llmStatusHandler 暴露脱敏后的模型接入状态，运维可以不进容器就判断配置是否生效。
+func llmStatusHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, envelope{"error": "method_not_allowed"})
+		return
+	}
+	writeJSON(w, 200, envelope{"service": appName, "llm": loadLLMConfig().Status()})
+}
+
+// llmChatHandler 是「不挂知识库」的裸对话接口，用于验证模型连通性、调试提示词。
+//
+// 与 /ask 的区别：不带 RAG 上下文，因此不能用来回答集群事实性问题，
+// 只用于连通性自检与提示词迭代。
+func llmChatHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, envelope{"error": "method_not_allowed"})
+		return
+	}
+	var req struct {
+		Message string `json:"message"`
+		System  string `json:"system"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
+	msg := strings.TrimSpace(req.Message)
+	if msg == "" {
+		writeJSON(w, 400, envelope{"error": "message_required"})
+		return
+	}
+	cfg := loadLLMConfig()
+	if !cfg.Enabled {
+		writeJSON(w, 503, envelope{
+			"error":  "llm_disabled",
+			"reason": llmDisabledReason(cfg, false),
+			"hint":   "设置 LLM_API_KEY 环境变量后重启；本地 RAG 问答仍可用 /api/v1/aiops/ask",
+		})
+		return
+	}
+	system := strings.TrimSpace(req.System)
+	if system == "" {
+		system = "你是 CloudOps 运维助手，用简体中文简洁作答。"
+	}
+	res, err := cfg.chat(r.Context(), []llmMessage{
+		{Role: "system", Content: system},
+		{Role: "user", Content: msg},
+	})
+	if err != nil {
+		writeJSON(w, 502, envelope{"error": "llm_call_failed", "message": err.Error(), "model": cfg.Model})
+		return
+	}
+	writeJSON(w, 200, envelope{
+		"service": appName,
+		"reply":   res.Content,
+		"usage": map[string]any{
+			"model": res.Model, "prompt_tokens": res.PromptTokens,
+			"output_tokens": res.OutputTokens, "total_tokens": res.TotalTokens,
+			"latency_ms": res.LatencyMs, "finish_reason": res.FinishReason,
+		},
 	})
 }
 
@@ -141,19 +284,98 @@ func diagnoseHandler(w http.ResponseWriter, r *http.Request) {
 		actions = []map[string]any{{"risk": "low", "action": "open_alert_detail", "need_approval": false}}
 	}
 	kb := searchKB(alertname+" "+namespace+" 诊断", 2)
-	writeJSON(w, 200, envelope{
-		"service":            appName,
-		"alertname":          alertname,
-		"namespace":          namespace,
-		"pod":                pod,
-		"summary":            summary,
+
+	// 诊断场景最需要模型：告警名 + 观测数据 + 知识库一起喂给模型，
+	// 让它产出根因排序，而不是靠字符串匹配 alertname 猜。
+	out := envelope{
+		"service":               appName,
+		"alertname":             alertname,
+		"namespace":             namespace,
+		"pod":                   pod,
+		"summary":               summary,
 		"root_cause_candidates": rootCauses,
-		"suggested_actions":  actions,
-		"observe_detail":     detail,
-		"observe_error":      errString(err),
-		"citations":          kb,
-		"flow":               []string{"alert", "metrics", "logs", "events", "runbook", "approval"},
-	})
+		"suggested_actions":     actions,
+		"observe_detail":        detail,
+		"observe_error":         errString(err),
+		"citations":             kb,
+		"flow":                  []string{"alert", "metrics", "logs", "events", "runbook", "approval"},
+		"llm_used":              false,
+	}
+
+	cfg := loadLLMConfig()
+	if cfg.Enabled {
+		prompt := buildDiagnosePrompt(alertname, namespace, pod, detail, errString(err), kb)
+		// 诊断需要输出结构化长文本，单独放宽 token 预算；
+		// 温度调低到 0.2，让同一条告警的结论更稳定、可复现。
+		res, lerr := cfg.chatWith(r.Context(), prompt, chatOptions{MaxTokens: envInt("LLM_DIAGNOSE_MAX_TOKENS", 2560), Temperature: 0.2})
+		if lerr != nil {
+			logJSON("warn", "llm_diagnose_failed", map[string]any{"alertname": alertname, "error": lerr.Error()})
+			out["llm_reason"] = "llm_call_failed: " + lerr.Error()
+		} else if res.Content != "" {
+			out["llm_analysis"] = res.Content
+			out["llm_used"] = true
+			out["llm_usage"] = map[string]any{
+				"model": res.Model, "prompt_tokens": res.PromptTokens,
+				"output_tokens": res.OutputTokens, "latency_ms": res.LatencyMs,
+				"finish_reason": res.FinishReason,
+				// finish_reason=length 表示撞到 max_tokens 被截断，
+				// 前端应提示「分析未写完」，而不是当成完整结论。
+				"truncated": res.FinishReason == "length",
+			}
+			logJSON("info", "llm_diagnose_ok", map[string]any{
+				"alertname": alertname, "latency_ms": res.LatencyMs,
+				"total_tokens": res.TotalTokens, "finish_reason": res.FinishReason,
+			})
+		}
+	} else {
+		out["llm_reason"] = llmDisabledReason(cfg, false)
+	}
+
+	writeJSON(w, 200, out)
+}
+
+// buildDiagnosePrompt 组装诊断提示词。
+//
+// 观测数据的 JSON 可能很大（日志/事件全量），这里先做字节截断再注入，
+// 既控制 token 成本，也避免超长上下文把真正有用的指标挤掉。
+func buildDiagnosePrompt(alertname, namespace, pod string, detail any, detailErr string, kb []kbDoc) []llmMessage {
+	var refs strings.Builder
+	for i, h := range kb {
+		fmt.Fprintf(&refs, "[%d] %s\n%s\n\n", i+1, h.Title, truncateRunes(h.Body, 600))
+	}
+	if refs.Len() == 0 {
+		refs.WriteString("（知识库未命中相关条目）")
+	}
+
+	observe := "（未取到观测数据）"
+	if detail != nil {
+		if b, jerr := json.Marshal(detail); jerr == nil {
+			observe = truncate(string(b), 3000)
+		}
+	} else if detailErr != "" {
+		observe = "（获取失败：" + detailErr + "）"
+	}
+
+	user := fmt.Sprintf(`【告警】%s
+【命名空间】%s
+【Pod】%s
+
+【观测数据（来自 cloudops-observe）】
+%s
+
+【知识库参考资料】
+%s
+
+请按以下格式作答：
+1. 最可能的根因（按可能性从高到低排序，每条给出判断依据）
+2. 建议的下一步排查动作（只读动作优先，写明具体命令或接口）
+3. 如需变更操作，单独列出并标注风险等级与「需人工审批」`,
+		alertname, namespace, firstNonEmpty(pod, "（未指定）"), observe, strings.TrimSpace(refs.String()))
+
+	return []llmMessage{
+		{Role: "system", Content: aiopsSystemPrompt},
+		{Role: "user", Content: user},
+	}
 }
 
 type toolDef struct {
@@ -177,6 +399,7 @@ func toolsHandler(w http.ResponseWriter, r *http.Request) {
 			{Name: "cicd_apps", Description: "List Argo/Harbor app status via cicd", Mutating: false},
 			{Name: "cicd_builds", Description: "List Jenkins build history", Mutating: false},
 			{Name: "ask_kb", Description: "RAG ask over local KB", Mutating: false},
+			{Name: "ask_llm", Description: "RAG + LLM ask (falls back to local KB when model unavailable)", Mutating: false},
 		},
 	})
 }
@@ -217,6 +440,26 @@ func toolInvokeHandler(w http.ResponseWriter, r *http.Request) {
 		q := strArg(args, "question", "CloudOps 如何回滚")
 		hits := searchKB(q, 3)
 		data = envelope{"answer": synthesizeAnswer(q, hits), "citations": hits}
+	case "ask_llm":
+		q := strArg(args, "question", "CloudOps 如何回滚")
+		hits := searchKB(q, 3)
+		cfg := loadLLMConfig()
+		if !cfg.Enabled {
+			data = envelope{
+				"answer": synthesizeAnswer(q, hits), "citations": hits,
+				"llm_used": false, "llm_reason": llmDisabledReason(cfg, false),
+			}
+			break
+		}
+		res, lerr := cfg.chat(r.Context(), buildRAGMessages(q, hits))
+		if lerr != nil {
+			err = lerr
+			break
+		}
+		data = envelope{
+			"answer": res.Content, "citations": hits, "llm_used": true,
+			"usage": envelope{"model": res.Model, "total_tokens": res.TotalTokens, "latency_ms": res.LatencyMs},
+		}
 	default:
 		writeJSON(w, 404, envelope{"error": "unknown_tool", "name": name})
 		return
@@ -417,9 +660,9 @@ func newID() string {
 // --- local RAG ---
 
 type kbDoc struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
-	Body  string `json:"body"`
+	ID    string  `json:"id"`
+	Title string  `json:"title"`
+	Body  string  `json:"body"`
 	Score float64 `json:"score,omitempty"`
 }
 
